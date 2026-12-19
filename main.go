@@ -253,6 +253,10 @@ func main() {
 	// (one `tmux list-sessions` per tick); 5s poll, 20s idle threshold.
 	go server.Hub().RunDetector(ctx, 5*time.Second, 20*time.Second)
 
+	// Attention alerts: tell registered phones and watches when an agent starts
+	// asking, or finishes. Does nothing without an APNs key or a registered device.
+	go server.Hub().RunAttention(ctx, 5*time.Second)
+
 	// ── Wait for shutdown signal ──────────────────────────────────────────────
 	<-sigCh
 	slog.Info("received shutdown signal, shutting down…")

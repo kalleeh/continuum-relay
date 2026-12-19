@@ -29,7 +29,8 @@ type Hub struct {
 
 	tokenMu      sync.Mutex
 	deviceTokens []string
-	apnsClient   *apns.Client // nil if APNs not configured
+	watchTokens  map[string]bool // which of deviceTokens belong to the Watch app (its own APNs topic)
+	apnsClient   *apns.Client    // nil if APNs not configured
 
 	// Per-session Live Activity push tokens (session name → APNs activity token),
 	// registered by the iOS client after it starts an activity. Distinct from
@@ -385,8 +386,9 @@ func (h *Hub) StatusSnapshot() [][]byte {
 }
 
 // RegisterDevice stores an APNs device token for push delivery.
-// Deduplicates and caps at maxDeviceTokens.
-func (h *Hub) RegisterDevice(token string) {
+// Deduplicates and caps at maxDeviceTokens. watch marks the Watch app's own
+// token, which is pushed to under the Watch app's bundle id.
+func (h *Hub) RegisterDevice(token string, watch bool) {
 	h.tokenMu.Lock()
 	defer h.tokenMu.Unlock()
 	for _, t := range h.deviceTokens {
@@ -396,10 +398,24 @@ func (h *Hub) RegisterDevice(token string) {
 	}
 	if len(h.deviceTokens) >= maxDeviceTokens {
 		// Drop the oldest token to make room
+		delete(h.watchTokens, h.deviceTokens[0])
 		h.deviceTokens = h.deviceTokens[1:]
 	}
 	h.deviceTokens = append(h.deviceTokens, token)
-	slog.Info("device registered for push", "token_suffix", token[max(0, len(token)-8):])
+	if watch {
+		if h.watchTokens == nil {
+			h.watchTokens = make(map[string]bool)
+		}
+		h.watchTokens[token] = true
+	}
+	slog.Info("device registered for push", "watch", watch, "token_suffix", token[max(0, len(token)-8):])
+}
+
+// hasDeviceTokens says whether anything has asked for pushes.
+func (h *Hub) hasDeviceTokens() bool {
+	h.tokenMu.Lock()
+	defer h.tokenMu.Unlock()
+	return len(h.deviceTokens) > 0
 }
 
 // RegisterActivity stores the Live Activity push token for a session, so the
@@ -563,10 +579,18 @@ func (h *Hub) sendAlert(alert apns.Alert) {
 	h.tokenMu.Lock()
 	tokens := make([]string, len(h.deviceTokens))
 	copy(tokens, h.deviceTokens)
+	watch := make(map[string]bool, len(h.watchTokens))
+	for t := range h.watchTokens {
+		watch[t] = true
+	}
 	h.tokenMu.Unlock()
 
 	for _, tok := range tokens {
 		tok := tok
+		alert := alert
+		if watch[tok] {
+			alert.TopicSuffix = ".watchkitapp"
+		}
 		go func() {
 			err := h.apnsClient.Send(tok, alert)
 			if err == nil {
@@ -578,6 +602,7 @@ func (h *Hub) sendAlert(alert apns.Alert) {
 				for i, t := range h.deviceTokens {
 					if t == tok {
 						h.deviceTokens = append(h.deviceTokens[:i], h.deviceTokens[i+1:]...)
+						delete(h.watchTokens, tok)
 						slog.Info("removed dead APNs device token", "token_suffix", tok[max(0, len(tok)-8):])
 						break
 					}

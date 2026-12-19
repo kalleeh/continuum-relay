@@ -37,6 +37,7 @@ type ClientMessage struct {
 	Allow         bool   `json:"allow,omitempty"`           // tool_permission_response
 	Token         string `json:"token,omitempty"`           // rotate_token
 	DeviceToken   string `json:"device_token,omitempty"`    // register_device
+	Platform      string `json:"platform,omitempty"`        // register_device: "watch" for the Watch app's own token
 	ActivityToken string `json:"activity_token,omitempty"`  // register_activity (Live Activity push token)
 	Force         bool   `json:"force,omitempty"`           // remove_project: delete even with unsaved work
 	Key           string `json:"key,omitempty"`             // send_key: up | down | enter | escape | one of a-z0-9
@@ -160,7 +161,10 @@ func HandleClient(ctx context.Context, conn *websocket.Conn, hub *Hub, authentic
 			if msg.DeviceToken == "" || !apnsTokenRe.MatchString(msg.DeviceToken) {
 				continue
 			}
-			hub.RegisterDevice(msg.DeviceToken)
+			if msg.Platform != "" && msg.Platform != "watch" {
+				continue
+			}
+			hub.RegisterDevice(msg.DeviceToken, msg.Platform == "watch")
 
 		case "register_activity":
 			// Live Activity push token for a session. Empty token unregisters

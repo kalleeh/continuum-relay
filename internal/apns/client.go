@@ -85,6 +85,9 @@ type Alert struct {
 	// earlier one still displayed/pending on the device (≤64 bytes). Empty = no
 	// collapsing. Used to dedup repeats of the same logical event per session.
 	CollapseID string
+	// TopicSuffix is added to the app's bundle id for the apns-topic: empty for the iPhone app,
+	// ".watchkitapp" for its Watch app, which has a push token (and a bundle id) of its own.
+	TopicSuffix string
 }
 
 // Send delivers a user-visible alert to the given APNs device token. Returns
@@ -121,7 +124,7 @@ func (c *Client) Send(deviceToken string, alert Alert) error {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+jwt)
-	req.Header.Set("apns-topic", c.bundleID)
+	req.Header.Set("apns-topic", c.bundleID+alert.TopicSuffix)
 	req.Header.Set("apns-push-type", "alert")
 	req.Header.Set("apns-priority", "10") // user-visible alert → deliver immediately
 	// Finite expiration so a queued alert isn't delivered hours late, after it
