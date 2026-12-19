@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -32,11 +33,16 @@ func TestAttentionSteps(t *testing.T) {
 
 // The alert names the session and what happened, and carries nothing else.
 func TestAttentionAlertHasNoContent(t *testing.T) {
-	asked := attentionAlert("fix-auth", attentionAsked)
+	glance := glancePayload([]glanceEntry{{"fix-auth", StateWaiting}, {"api", StateWorking}})
+	asked := attentionAlert("fix-auth", attentionAsked, glance)
 	if asked.Title != "fix-auth" || asked.Body != "Waiting for you" || asked.SessionID != "fix-auth" || asked.Category != "SESSION_PERMISSION" || asked.CollapseID != "ask:fix-auth" {
 		t.Errorf("asked alert: %+v", asked)
 	}
-	done := attentionAlert("fix-auth", attentionFinished)
+	raw, _ := json.Marshal(asked.Extra)
+	if string(raw) != `{"ghost":{"sessions":[{"name":"fix-auth","state":"waiting"},{"name":"api","state":"working"}]}}` {
+		t.Errorf("glance payload: %s", raw)
+	}
+	done := attentionAlert("fix-auth", attentionFinished, nil)
 	if done.Body != "Finished" || done.Category != "SESSION_FINISHED" || done.CollapseID != "done:fix-auth" {
 		t.Errorf("finished alert: %+v", done)
 	}
@@ -75,5 +81,21 @@ func TestRegisterDeviceKeepsWatchTokensApart(t *testing.T) {
 	}
 	if h.watchTokens[watch] {
 		t.Fatal("an evicted watch token is still marked")
+	}
+}
+
+func TestGlanceIsBoundedAndKeyed(t *testing.T) {
+	var many []glanceEntry
+	for i := 0; i < 30; i++ {
+		many = append(many, glanceEntry{Name: strings.Repeat("s", i+1), State: StateIdle})
+	}
+	got := glancePayload(many)["ghost"].(map[string]any)["sessions"].([]glanceEntry)
+	if len(got) != maxGlance {
+		t.Errorf("%d entries, want %d", len(got), maxGlance)
+	}
+	a := []glanceEntry{{"x", StateWorking}}
+	b := []glanceEntry{{"x", StateDone}}
+	if glanceKey(a) == glanceKey(b) || glanceKey(a) != glanceKey([]glanceEntry{{"x", StateWorking}}) {
+		t.Error("the key must change with a state and with nothing else")
 	}
 }

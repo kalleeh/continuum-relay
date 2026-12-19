@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
@@ -52,11 +53,64 @@ func (a *attention) step(now string) attentionEvent {
 }
 
 // attentionAlert is the push for an event: the session's name and a fixed phrase, never session content.
-func attentionAlert(session string, ev attentionEvent) apns.Alert {
+// glance (every watched session's name and state) rides along for the Watch's face.
+func attentionAlert(session string, ev attentionEvent, glance map[string]any) apns.Alert {
 	if ev == attentionAsked {
-		return apns.Alert{Title: session, Body: "Waiting for you", SessionID: session, Category: "SESSION_PERMISSION", CollapseID: "ask:" + session}
+		return apns.Alert{Title: session, Body: "Waiting for you", SessionID: session, Category: "SESSION_PERMISSION", CollapseID: "ask:" + session, Extra: glance}
 	}
-	return apns.Alert{Title: session, Body: "Finished", SessionID: session, Category: "SESSION_FINISHED", CollapseID: "done:" + session}
+	return apns.Alert{Title: session, Body: "Finished", SessionID: session, Category: "SESSION_FINISHED", CollapseID: "done:" + session, Extra: glance}
+}
+
+// glanceEntry is one session on the Watch's face: its name and state.
+type glanceEntry struct {
+	Name  string `json:"name"`
+	State string `json:"state"`
+}
+
+// maxGlance bounds the list so the push stays small.
+const maxGlance = 12
+
+// glancePayload wraps the list the way the Watch app reads it.
+func glancePayload(entries []glanceEntry) map[string]any {
+	if len(entries) > maxGlance {
+		entries = entries[:maxGlance]
+	}
+	return map[string]any{"ghost": map[string]any{"sessions": entries}}
+}
+
+// glanceKey is the list as one string, to tell whether it changed.
+func glanceKey(entries []glanceEntry) string {
+	var b strings.Builder
+	for _, e := range entries {
+		b.WriteString(e.Name)
+		b.WriteByte('=')
+		b.WriteString(e.State)
+		b.WriteByte(';')
+	}
+	return b.String()
+}
+
+// glanceQuiet is the least time between two silent pushes of the glance: the system only delivers a few an
+// hour, so changes are gathered up. Alerts carry the glance too and are not held back.
+const glanceQuiet = 2 * time.Minute
+
+// sendGlance pushes the list silently to the registered Watch apps.
+func (h *Hub) sendGlance(entries []glanceEntry) {
+	h.tokenMu.Lock()
+	tokens := make([]string, 0, len(h.watchTokens))
+	for t := range h.watchTokens {
+		tokens = append(tokens, t)
+	}
+	h.tokenMu.Unlock()
+	payload := glancePayload(entries)
+	for _, tok := range tokens {
+		tok := tok
+		go func() {
+			if err := h.apnsClient.SendBackground(tok, ".watchkitapp", "ghost-glance", payload); err != nil {
+				slog.Warn("glance push failed", "err", err, "token_suffix", tok[max(0, len(tok)-8):])
+			}
+		}()
+	}
 }
 
 // watchesAttention says whether a session is one to read: the agents and terminals the relay runs, not the
@@ -73,6 +127,7 @@ func (h *Hub) RunAttention(ctx context.Context, poll time.Duration) {
 		return
 	}
 	seen := make(map[string]*attention)
+	sentGlance, sentGlanceAt := "", time.Time{}
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 	slog.Info("attention alerts started", "poll", poll)
@@ -83,9 +138,16 @@ func (h *Hub) RunAttention(ctx context.Context, poll time.Duration) {
 		case <-ticker.C:
 			if !h.hasDeviceTokens() {
 				clear(seen) // nobody to tell: start from a fresh baseline when somebody registers
+				sentGlance = ""
 				continue
 			}
 			live := make(map[string]bool)
+			var glance []glanceEntry
+			type event struct {
+				name string
+				ev   attentionEvent
+			}
+			var events []event
 			for _, rec := range h.ListSessions() {
 				if !watchesAttention(rec) {
 					continue
@@ -100,9 +162,22 @@ func (h *Hub) RunAttention(ctx context.Context, poll time.Duration) {
 					a = &attention{}
 					seen[rec.Name] = a
 				}
+				glance = append(glance, glanceEntry{Name: rec.Name, State: screen.State})
 				if ev := a.step(screen.State); ev != attentionNone {
-					h.sendAlert(attentionAlert(rec.Name, ev))
+					events = append(events, event{rec.Name, ev})
 				}
+			}
+			// the session list comes in no fixed order: sorted, so the same states always make the same list
+			sort.Slice(glance, func(i, j int) bool { return glance[i].Name < glance[j].Name })
+			key := glanceKey(glance)
+			for _, e := range events {
+				h.sendAlert(attentionAlert(e.name, e.ev, glancePayload(glance)))
+			}
+			if len(events) > 0 {
+				sentGlance, sentGlanceAt = key, time.Now()
+			} else if key != sentGlance && time.Since(sentGlanceAt) >= glanceQuiet {
+				h.sendGlance(glance)
+				sentGlance, sentGlanceAt = key, time.Now()
 			}
 			for name := range seen {
 				if !live[name] {

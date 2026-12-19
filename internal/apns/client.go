@@ -88,6 +88,9 @@ type Alert struct {
 	// TopicSuffix is added to the app's bundle id for the apns-topic: empty for the iPhone app,
 	// ".watchkitapp" for its Watch app, which has a push token (and a bundle id) of its own.
 	TopicSuffix string
+	// Extra is added to the payload beside "aps" (never session content: names and states only). When set,
+	// the push also wakes the app ("content-available"), so it can bring its own state up to date.
+	Extra map[string]any
 }
 
 // Send delivers a user-visible alert to the given APNs device token. Returns
@@ -103,16 +106,20 @@ func (c *Client) Send(deviceToken string, alert Alert) error {
 	if category == "" {
 		category = "SESSION_FINISHED"
 	}
-	payload := map[string]any{
-		"aps": map[string]any{
-			"alert": map[string]string{
-				"title": alert.Title,
-				"body":  alert.Body,
-			},
-			"sound":    "default",
-			"category": category,
+	aps := map[string]any{
+		"alert": map[string]string{
+			"title": alert.Title,
+			"body":  alert.Body,
 		},
-		"sessionId": alert.SessionID,
+		"sound":    "default",
+		"category": category,
+	}
+	payload := map[string]any{"aps": aps, "sessionId": alert.SessionID}
+	if len(alert.Extra) > 0 {
+		aps["content-available"] = 1
+		for k, v := range alert.Extra {
+			payload[k] = v
+		}
 	}
 	data, err := json.Marshal(payload)
 	if err != nil {
@@ -158,6 +165,57 @@ func (c *Client) Send(deviceToken string, alert Alert) error {
 		}
 		// 410 Unregistered / 400 BadDeviceToken mean the token is permanently
 		// dead — signal the caller to delete it.
+		if resp.StatusCode == http.StatusGone || errResp.Reason == "BadDeviceToken" {
+			return fmt.Errorf("%w (%d %s)", ErrTokenInvalid, resp.StatusCode, errResp.Reason)
+		}
+		return fmt.Errorf("APNs returned %d: %s", resp.StatusCode, errResp.Reason)
+	}
+	return nil
+}
+
+// SendBackground delivers a silent push that only wakes the app to read extra (names and states, never
+// session content). The system delivers these when it sees fit, a few an hour at most. Returns
+// ErrTokenInvalid (wrapped) for a dead token, like Send.
+func (c *Client) SendBackground(deviceToken, topicSuffix, collapseID string, extra map[string]any) error {
+	jwt, err := c.getJWT()
+	if err != nil {
+		return fmt.Errorf("building APNs JWT: %w", err)
+	}
+	payload := map[string]any{"aps": map[string]any{"content-available": 1}}
+	for k, v := range extra {
+		payload[k] = v
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest(http.MethodPost, apnsURL+deviceToken, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+jwt)
+	req.Header.Set("apns-topic", c.bundleID+topicSuffix)
+	req.Header.Set("apns-push-type", "background")
+	req.Header.Set("apns-priority", "5") // required for background pushes
+	req.Header.Set("apns-expiration", strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10))
+	if collapseID != "" {
+		req.Header.Set("apns-collapse-id", collapseID)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("APNs request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		var errResp struct {
+			Reason string `json:"reason"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&errResp)
+		if resp.StatusCode == http.StatusForbidden {
+			c.invalidateJWT()
+		}
 		if resp.StatusCode == http.StatusGone || errResp.Reason == "BadDeviceToken" {
 			return fmt.Errorf("%w (%d %s)", ErrTokenInvalid, resp.StatusCode, errResp.Reason)
 		}
