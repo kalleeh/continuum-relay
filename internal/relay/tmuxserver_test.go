@@ -25,6 +25,9 @@ func tmuxSocket(t *testing.T) context.Context {
 	t.Setenv("TMUX_TMPDIR", dir)
 	t.Setenv("TMUX", "")
 	t.Setenv("CONTINUUM_NO_USER_SCOPE", "1") // a CI machine has no user manager
+	captureMu.Lock() // the last test may have had a session of the same name
+	clear(captureCache)
+	captureMu.Unlock()
 	ctx := context.Background()
 	t.Cleanup(func() { _ = tmuxCommand(ctx, "kill-server").Run() })
 	return ctx
