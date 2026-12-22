@@ -24,7 +24,7 @@ import (
 //	device -> relay  {"type":"audio_chunk","id":"7","data":"<base64 of little-endian 16-bit mono PCM>"}  (many)
 //	device -> relay  {"type":"audio_end","id":"7"}
 //	relay  -> device {"type":"transcript","id":"7","text":"fix the failing test"}
-//	               or {"type":"error","code":"transcribe_failed","message":"..."}
+//	               or {"type":"error","code":"transcribe_failed","message":"...","id":"7"}
 //
 // It is available when CONTINUUM_WHISPER_BIN (whisper.cpp's whisper-cli) and CONTINUUM_WHISPER_MODEL (a ggml model
 // such as ggml-base.en.bin) are set; hello then lists the "transcribe" feature.
@@ -36,6 +36,10 @@ const (
 // Only a couple of recordings are turned into text at once: whisper uses every core it is given, and a client that sent
 // recordings faster than they can be handled would otherwise start a process for each.
 var transcribeSlots = make(chan struct{}, 2)
+
+// transcribeTimeout is under the minute after which the desk device gives up, so a late answer cannot be taken
+// for the answer to its next recording.
+const transcribeTimeout = 50 * time.Second
 
 type Transcriber struct {
 	Bin, Model, Lang string
@@ -110,9 +114,10 @@ func (t *Transcriber) Transcribe(ctx context.Context, pcm []byte, rate int) (str
 		return "", err
 	}
 	f.Close()
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, transcribeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, t.Bin, "-m", t.Model, "-f", f.Name(), "-l", t.Lang, "-t", strconv.Itoa(t.Threads), "-nt", "-np")
+	cmd.WaitDelay = 2 * time.Second // do not wait on for a pipe a child of it still holds
 	var out, errOut bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errOut
 	if err := cmd.Run(); err != nil {
@@ -148,20 +153,29 @@ func (a *audioInbox) add(id, data string) bool {
 	return true
 }
 
+// writeAudioError is writeError with the recording it is about, when known.
+func writeAudioError(ctx context.Context, conn *websocket.Conn, code, message, id string) {
+	e := map[string]string{"type": "error", "code": code, "message": message}
+	if id != "" {
+		e["id"] = id
+	}
+	writeJSON(ctx, conn, e)
+}
+
 // handleAudio takes one of the three audio messages from a client.
 func handleAudio(ctx context.Context, conn *websocket.Conn, inbox *audioInbox, msg ClientMessage) {
 	t := CurrentTranscriber()
 	switch msg.Type {
 	case "audio_begin":
 		if t == nil {
-			writeError(ctx, conn, "transcribe_unavailable", "this relay has no speech recogniser set up")
+			writeAudioError(ctx, conn, "transcribe_unavailable", "this relay has no speech recogniser set up", msg.ID)
 			return
 		}
 		inbox.begin(msg.ID, msg.Rate)
 	case "audio_chunk":
 		if t != nil && !inbox.add(msg.ID, msg.Data) {
 			inbox.id = ""
-			writeError(ctx, conn, "audio_invalid", "the audio was not valid or too long")
+			writeAudioError(ctx, conn, "audio_invalid", "the audio was not valid or too long", msg.ID)
 		}
 	case "audio_end":
 		if t == nil || msg.ID != inbox.id || inbox.id == "" {
@@ -179,12 +193,12 @@ func handleAudio(ctx context.Context, conn *websocket.Conn, inbox *audioInbox, m
 			case transcribeSlots <- struct{}{}:
 				defer func() { <-transcribeSlots }()
 			default:
-				writeError(ctx, conn, "transcribe_busy", "the relay is already transcribing")
+				writeAudioError(ctx, conn, "transcribe_busy", "the relay is already transcribing", id)
 				return
 			}
 			text, err := t.Transcribe(ctx, pcm, rate)
 			if err != nil {
-				writeError(ctx, conn, "transcribe_failed", err.Error())
+				writeAudioError(ctx, conn, "transcribe_failed", err.Error(), id)
 				return
 			}
 			writeJSON(ctx, conn, map[string]string{"type": "transcript", "id": id, "text": text})

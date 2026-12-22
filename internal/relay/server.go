@@ -56,8 +56,10 @@ type Server struct {
 // terminal endpoint too, instead of leaving the old token valid there until restart.
 func NewServer(addr string, authenticator *auth.Authenticator, apnsClient *apns.Client, peersMgr *peers.Manager, listener net.Listener) *Server {
 	info := sysinfo.Detect()
+	hub := NewHub(apnsClient)
+	hub.useTokenFile(stateFile("push-tokens.json"))
 	return &Server{
-		hub:        NewHub(apnsClient),
+		hub:        hub,
 		auth:       authenticator,
 		broker:     NewPermissionBroker(),
 		peers:      peersMgr,

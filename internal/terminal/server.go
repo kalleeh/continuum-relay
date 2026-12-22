@@ -179,7 +179,7 @@ func (s *Server) handleConn(ctx context.Context, conn *websocket.Conn, remoteAdd
 
 	// Tell the session where the file-transfer shared directory is, so agents
 	// (and the user) can read/write files uploaded from the iOS client. Not a
-	// secret, so stripSecrets leaves it; it's a sibling of the projects tree
+	// secret, so StripSecrets leaves it; it's a sibling of the projects tree
 	// (never inside a repo) — see sysinfo.detectSharedDir.
 	if s.SharedDir != "" {
 		env = append(env, "CONTINUUM_SHARED_DIR="+s.SharedDir)
@@ -193,7 +193,7 @@ func (s *Server) handleConn(ctx context.Context, conn *websocket.Conn, remoteAdd
 	// survives rotation since the holder can rotate the token themselves). The
 	// in-session `continuum-relay` CLI does not depend on these being present:
 	// loadToken() falls back to reading /etc/continuum/env (mode 0600).
-	env = stripSecrets(env)
+	env = StripSecrets(env)
 
 	// Drop privileges to the configured user for PTY sessions.
 	// The relay runs as root or with CAP_NET_ADMIN as a service user (e.g. ubuntu);
@@ -401,15 +401,22 @@ func (s *Server) handleConn(ctx context.Context, conn *websocket.Conn, remoteAdd
 // CONTINUUM_NO_USER_SCOPE, or no systemd-run) points XDG-aware tools at a path
 // that may not exist.
 func buildPTYCommand(command []string) (*exec.Cmd, bool) {
+	args, scoped := UserScope(command)
+	return exec.Command(args[0], args[1:]...), scoped
+}
+
+// UserScope wraps command as described above. The relay package uses it too, for
+// the tmux command that may start the user's tmux server.
+func UserScope(command []string) ([]string, bool) {
 	if runtime.GOOS != "linux" || os.Getenv("CONTINUUM_NO_USER_SCOPE") == "1" {
-		return exec.Command(command[0], command[1:]...), false
+		return command, false
 	}
 	if _, err := exec.LookPath("systemd-run"); err != nil {
 		// Falling back to plain exec means PTYs land in the relay's own cgroup
 		// and will NOT survive a relay restart. Warn loudly — this silently
 		// defeats the session-survival design otherwise.
 		slog.Warn("systemd-run not found on PATH; PTY sessions will run in the relay's cgroup and will NOT survive a relay restart")
-		return exec.Command(command[0], command[1:]...), false
+		return command, false
 	}
 	// NOTE: do NOT pass exec-context properties (NoNewPrivileges,
 	// AmbientCapabilities, CapabilityBoundingSet) here. A `--scope` unit adopts
@@ -420,14 +427,14 @@ func buildPTYCommand(command []string) (*exec.Cmd, bool) {
 	// caps are not passed across the systemd-run/dbus spawn, and the relay's
 	// own NoNewPrivileges=true already bounds what the scope can escalate to.
 	args := []string{
+		"systemd-run",
 		"--user",
 		"--scope",
 		"--quiet",
 		"--collect", // garbage-collect the transient scope when it exits
 		"--",
 	}
-	args = append(args, command...)
-	return exec.Command("systemd-run", args...), true
+	return append(args, command...), true
 }
 
 // secretEnvPrefixes are the environment-variable name prefixes the relay must
@@ -442,9 +449,9 @@ var secretEnvPrefixes = []string{
 	"APNS_",
 }
 
-// stripSecrets returns env with any entry whose name matches a secret prefix
+// StripSecrets returns env with any entry whose name matches a secret prefix
 // removed. The input slice is not modified.
-func stripSecrets(env []string) []string {
+func StripSecrets(env []string) []string {
 	out := make([]string, 0, len(env))
 	for _, e := range env {
 		secret := false

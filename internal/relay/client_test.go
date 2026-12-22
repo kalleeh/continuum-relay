@@ -28,7 +28,11 @@ func dialClient(t *testing.T) (*websocket.Conn, context.Context) {
 	t.Helper()
 	hub := NewHub(nil)
 	a := auth.New("test-token")
+	var handlers sync.WaitGroup // srv.Close does not wait for a websocket's handler, which reads what tests reset
+	t.Cleanup(handlers.Wait)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers.Add(1)
+		defer handlers.Done()
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
@@ -140,7 +144,7 @@ func TestAudioOverAConnection(t *testing.T) {
 	// a chunk that is not valid base64 is refused, and the recording is dropped
 	send(t, ctx, conn, map[string]any{"type": "audio_begin", "id": "9", "rate": 16000})
 	send(t, ctx, conn, map[string]any{"type": "audio_chunk", "id": "9", "data": "!!!"})
-	if m := expect(t, ctx, conn, "error"); m["code"] != "audio_invalid" {
+	if m := expect(t, ctx, conn, "error"); m["code"] != "audio_invalid" || m["id"] != "9" {
 		t.Errorf("bad chunk: %v", m)
 	}
 	send(t, ctx, conn, map[string]any{"type": "audio_end", "id": "9"}) // nothing to finish: silently ignored
@@ -151,7 +155,7 @@ func TestAudioWithoutARecogniser(t *testing.T) {
 	t.Cleanup(resetTranscriberForTest)
 	conn, ctx := dialClient(t)
 	send(t, ctx, conn, map[string]any{"type": "audio_begin", "id": "1", "rate": 16000})
-	if m := expect(t, ctx, conn, "error"); m["code"] != "transcribe_unavailable" {
+	if m := expect(t, ctx, conn, "error"); m["code"] != "transcribe_unavailable" || m["id"] != "1" {
 		t.Errorf("%v", m)
 	}
 }

@@ -20,15 +20,15 @@ import (
 //
 // The markers are those of Kiro CLI (v3) and Claude Code, read from their real screens.
 
-// csiRe matches the escape sequences capture-pane -e emits.
-var csiRe = regexp.MustCompile("\x1b\\[[0-9;?]*[ -/]*[@-~]")
+// csiRe matches the escape sequences capture-pane -e emits: CSI, OSC (hyperlinks) and line-drawing shifts.
+var csiRe = regexp.MustCompile("\x1b\\[[0-9;?]*[ -/]*[@-~]|\x1b\\][^\x07\x1b]*(?:\x07|\x1b\\\\)|\x1b[()][0-9A-Za-z]|[\x0e\x0f]")
 
 func stripEscapes(s string) string { return csiRe.ReplaceAllString(s, "") }
 
 // keepStyle removes escape sequences other than colours and attributes (SGR), which the device understands.
 func keepStyle(s string) string {
 	return csiRe.ReplaceAllStringFunc(s, func(seq string) string {
-		if strings.HasSuffix(seq, "m") && !strings.Contains(seq, "?") {
+		if strings.HasPrefix(seq, "\x1b[") && strings.HasSuffix(seq, "m") && !strings.Contains(seq, "?") {
 			return seq
 		}
 		return ""
@@ -94,7 +94,8 @@ var (
 	tokensRe       = regexp.MustCompile(`[↓↑]\s*([\d.]+k?)\s*tokens`)
 	numberedRe     = regexp.MustCompile(`^❯\s*\d{1,2}[.)]\s+\S`)
 	cursorRe       = regexp.MustCompile(`^❯\s+\S`)
-	choiceRe       = regexp.MustCompile(`\[[yYnN](/[a-zA-Z])+\]|\([yYnN]/[a-zA-Z]\)`)
+	optionRe       = regexp.MustCompile(`^\d{1,2}[.)]\s+\S`)
+	choiceRe       = regexp.MustCompile(`(?:\[[yYnN](/[a-zA-Z])+\]|\([yYnN]/[a-zA-Z]\))[\s:?>]*$`) // at the end of the line: a prompt, not talk of one
 	kiroStatusRe   = regexp.MustCompile(`^(\S.*?) · (\S.*?) · \S?\s*(\d{1,3})%\s*(.*)$`)
 	kiroWorkingRe  = regexp.MustCompile(`(?i)^›\s+kiro is working(?:\s*·\s*([0-9hms ]+?))?\s*(?:·|$)`)
 	creditsRe      = regexp.MustCompile(`^▸\s*Credits:\s*turn\s*([\d.]+).*?Time:\s*(.+)$`)
@@ -103,7 +104,8 @@ var (
 	contextLeftRe  = regexp.MustCompile(`(?i)(\d{1,3})%\s*(?:context left|remaining)|context[^\d]{0,30}(\d{1,3})%\s*(?:left|remaining)`)
 	toolCallRe     = regexp.MustCompile(`^[⏺●•]\s*[A-Z][A-Za-z_]*\(`)
 	replyRe        = regexp.MustCompile(`^[⏺●•]\s*\S`)
-	spinnerLineRe  = regexp.MustCompile(`^[✻✶✳✢✽·*●◐◓◑◒⠀-⣿ᗤ]\s+\S`)
+	spinnerLineRe  = regexp.MustCompile(`^[✻✶✳✢✽·*◐◓◑◒⠀-⣿ᗤ]\s+\S`)                                            // not ●, which starts a reply on some systems
+	turnEndRe      = regexp.MustCompile(`^[✻✶✳✢✽·*]\s+\p{L}+ for ((?:\d+h\s*)?(?:\d+m\s*)?\d+s)(?:\s*·.*)?$`) // Claude's "✻ Cooked for 1m 6s", when a turn is over
 )
 
 // kiroPlaceholder is what Kiro's prompt shows when nothing is typed; the other placeholder says it is still starting up.
@@ -187,7 +189,7 @@ func parseScreen(raw string) Screen {
 
 	boxFirst, boxLast := inputBox(rows)
 	var all []row
-	working, menuFooter, sawCredits, thinking := false, false, false, false
+	working, menuFooter, sawCredits, thinking, turnEnded := false, false, false, false, false
 	creditsAt := -1
 	for i, r := range rows {
 		switch {
@@ -269,6 +271,10 @@ func parseScreen(raw string) Screen {
 		if strings.Contains(strings.ToLower(r.core), "esc to interrupt") { // Claude's older status line
 			working = true
 		}
+		if m := turnEndRe.FindStringSubmatch(r.core); m != nil {
+			turnEnded, s.Meta.Took = true, m[1]
+			continue
+		}
 		if spinnerLineRe.MatchString(r.core) && (strings.Contains(r.core, "…") || strings.Contains(r.core, "...") ||
 			strings.Contains(r.core, "to interrupt") || elapsedRe.MatchString(r.core)) {
 			working = true
@@ -338,7 +344,11 @@ func parseScreen(raw string) Screen {
 	waiting := false
 	for i := len(all) - 1; i >= 0 && i >= len(all)-14; i-- {
 		core := all[i].core
-		if numberedRe.MatchString(core) || (menuFooter && cursorRe.MatchString(core)) || (i >= len(all)-6 && choiceRe.MatchString(core)) {
+		if boxFirst >= 0 && strings.HasPrefix(all[i].plain, "❯") {
+			continue // the user's own message ("❯ 1. fix this"), at the left edge above Claude's input box; a menu is indented
+		}
+		if (numberedRe.MatchString(core) && (menuFooter || anotherOption(all[i+1:]))) || (menuFooter && cursorRe.MatchString(core)) ||
+			(boxFirst < 0 && i >= len(all)-6 && choiceRe.MatchString(core) && !replyRe.MatchString(core)) {
 			waiting = true
 			break
 		}
@@ -353,6 +363,9 @@ func parseScreen(raw string) Screen {
 		s.State = StateWorking
 	default:
 		shown, s.State = reply(all, sawCredits, creditsAt)
+		if turnEnded { // the reply may be so long that its first line has scrolled off
+			s.State = StateDone
+		}
 		if s.Meta.Input != "" && (s.State == StateDone || s.State == StateIdle) {
 			shown = append(append([]row{}, shown...), row{styled: "› " + s.Meta.Input, plain: "› " + s.Meta.Input})
 		}
@@ -368,7 +381,7 @@ func parseScreen(raw string) Screen {
 	// a very long reply is cut at its start, so what is nearest the prompt is kept
 	total := 0
 	for i := len(s.Lines) - 1; i >= 0; i-- {
-		total += len(s.Lines[i]) + 4
+		total += len(jsonText(s.Lines[i])) + 1
 		if total > replyByteBudget {
 			s.Lines = s.Lines[i+1:]
 			break
@@ -377,10 +390,20 @@ func parseScreen(raw string) Screen {
 	return s
 }
 
+// anotherOption says whether a numbered option follows the one under the cursor, as in any menu.
+func anotherOption(rest []row) bool {
+	for _, r := range rest {
+		if optionRe.MatchString(r.core) {
+			return true
+		}
+	}
+	return false
+}
+
 const (
 	waitingBlockMax = 9
 	replyBlockMax   = 200       // lines of a reply the device can scroll through
-	replyByteBudget = 40 * 1024 // and the most it is sent: the device's receive buffer is 64 KB
+	replyByteBudget = 48 * 1024 // and the most it is sent, as JSON: the device's receive buffer is 64 KB
 	idleTail        = 9
 	maxHistory      = 1000 // scrollback lines a client may ask to look through
 )
@@ -474,6 +497,12 @@ var (
 // reused for captureTTL, however many clients (or polls) ask.
 var busySince = map[string]time.Time{} // when each session was first seen busy; guarded by captureMu
 
+func forgetBusy(name string) {
+	captureMu.Lock()
+	delete(busySince, name)
+	captureMu.Unlock()
+}
+
 func formatElapsed(d time.Duration) string {
 	sec := int(d.Seconds())
 	switch {
@@ -496,13 +525,19 @@ func (h *Hub) CaptureScreenStyled(name string, history int) (Screen, error) {
 		return c.screen, nil
 	}
 	captureMu.Unlock()
+	return h.captureStyledNow(name, history)
+}
 
+// captureStyledNow captures without looking in the cache first, for a decision that needs the screen as it is.
+func (h *Hub) captureStyledNow(name string, history int) (Screen, error) {
+	key := name + "|" + strconv.Itoa(history)
 	args := []string{"capture-pane", "-e", "-p"}
 	if history > 0 {
 		args = append(args, "-S", "-"+strconv.Itoa(history))
 	}
 	out, err := h.runOnSession(name, append(args, "-t", "{target}")...)
 	if err != nil {
+		forgetBusy(name) // it is gone: one started later under this name is not this one
 		return Screen{}, err
 	}
 	screen := parseScreen(string(out))

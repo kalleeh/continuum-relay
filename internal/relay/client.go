@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -42,7 +43,9 @@ type ClientMessage struct {
 	Force         bool   `json:"force,omitempty"`           // remove_project: delete even with unsaved work
 	Key           string `json:"key,omitempty"`             // send_key: up | down | enter | escape | one of a-z0-9
 	Lines         int    `json:"lines,omitempty"`           // capture_screen: how many trailing lines
-	Text          string `json:"text,omitempty"`            // send_text: typed into the session, no Enter
+	Text          string `json:"text,omitempty"`            // send_text: typed into the session
+	Enter         bool   `json:"enter,omitempty"`           // send_text: press Enter once it is typed
+	UnlessWaiting bool   `json:"unless_waiting,omitempty"`  // send_text: type nothing if the session is asking something
 	Agent         string `json:"agent,omitempty"`           // start_session: claude | kiro | terminal
 	Project       string `json:"project,omitempty"`         // start_session: one of the names list_projects returns
 	Status        bool   `json:"status,omitempty"`          // list_sessions: also send each session's working/idle state
@@ -52,6 +55,12 @@ type ClientMessage struct {
 	Rate          int    `json:"rate,omitempty"`            // audio_begin: samples per second of the 16-bit mono audio that follows
 	Data          string `json:"data,omitempty"`            // audio_chunk: base64 of some of that audio
 }
+
+const (
+	// pingTimeout is longer than any one request takes: the answer is only seen between two of them.
+	pingTimeout  = 40 * time.Second
+	writeTimeout = 15 * time.Second
+)
 
 func HandleClient(ctx context.Context, conn *websocket.Conn, hub *Hub, authenticator *auth.Authenticator, clientID string) {
 	slog.Info("client connected", "id", clientID)
@@ -71,7 +80,7 @@ func HandleClient(ctx context.Context, conn *websocket.Conn, hub *Hub, authentic
 			case <-ctx.Done():
 				return
 			case data := <-statusCh:
-				if err := conn.Write(ctx, websocket.MessageText, data); err != nil {
+				if err := writeText(ctx, conn, data); err != nil {
 					cancel()
 					return
 				}
@@ -86,7 +95,11 @@ func HandleClient(ctx context.Context, conn *websocket.Conn, hub *Hub, authentic
 		for {
 			select {
 			case <-ticker.C:
-				if err := conn.Ping(ctx); err != nil {
+				// A client that has gone (or an app iOS has suspended, whose connection stays up) never answers.
+				pingCtx, pingCancel := context.WithTimeout(ctx, pingTimeout)
+				err := conn.Ping(pingCtx)
+				pingCancel()
+				if err != nil {
 					cancel()
 					return
 				}
@@ -118,13 +131,13 @@ func HandleClient(ctx context.Context, conn *websocket.Conn, hub *Hub, authentic
 			handleAudio(ctx, conn, &inbox, msg)
 
 		case "list_sessions":
-			_ = conn.Write(ctx, websocket.MessageText, hub.SessionListJSON())
+			_ = writeText(ctx, conn, hub.SessionListJSON())
 			// A client that asks ("status": true; the desk device does) also gets each session's
 			// current working/idle state, which is otherwise only pushed when it changes. Other
 			// clients get exactly what they always did.
 			if msg.Status {
 				for _, status := range hub.StatusSnapshot() {
-					_ = conn.Write(ctx, websocket.MessageText, status)
+					_ = writeText(ctx, conn, status)
 				}
 			}
 
@@ -137,7 +150,7 @@ func HandleClient(ctx context.Context, conn *websocket.Conn, hub *Hub, authentic
 				writeError(ctx, conn, "create_failed", err.Error())
 				continue
 			}
-			_ = conn.Write(ctx, websocket.MessageText, hub.SessionListJSON())
+			_ = writeText(ctx, conn, hub.SessionListJSON())
 
 		case "attach_session":
 			if !sessionNameRe.MatchString(msg.Name) {
@@ -155,7 +168,7 @@ func HandleClient(ctx context.Context, conn *websocket.Conn, hub *Hub, authentic
 				continue
 			}
 			hub.DeleteSession(msg.Name)
-			_ = conn.Write(ctx, websocket.MessageText, hub.SessionListJSON())
+			_ = writeText(ctx, conn, hub.SessionListJSON())
 
 		case "register_device":
 			if msg.DeviceToken == "" || !apnsTokenRe.MatchString(msg.DeviceToken) {
@@ -165,6 +178,11 @@ func HandleClient(ctx context.Context, conn *websocket.Conn, hub *Hub, authentic
 				continue
 			}
 			hub.RegisterDevice(msg.DeviceToken, msg.Platform == "watch")
+
+		case "unregister_device":
+			if apnsTokenRe.MatchString(msg.DeviceToken) {
+				hub.UnregisterDevice(msg.DeviceToken)
+			}
 
 		case "register_activity":
 			// Live Activity push token for a session. Empty token unregisters
@@ -255,14 +273,14 @@ func HandleClient(ctx context.Context, conn *websocket.Conn, hub *Hub, authentic
 				writeError(ctx, conn, "start_failed", err.Error())
 				continue
 			}
-			_ = conn.Write(ctx, websocket.MessageText, hub.SessionListJSON())
+			_ = writeText(ctx, conn, hub.SessionListJSON())
 
 		case "end_session":
 			if err := hub.EndSession(msg.Name); err != nil {
 				writeError(ctx, conn, "end_failed", err.Error())
 				continue
 			}
-			_ = conn.Write(ctx, websocket.MessageText, hub.SessionListJSON())
+			_ = writeText(ctx, conn, hub.SessionListJSON())
 
 		case "send_key":
 			if err := hub.SendKey(msg.Session, msg.Key); err != nil {
@@ -270,7 +288,9 @@ func HandleClient(ctx context.Context, conn *websocket.Conn, hub *Hub, authentic
 			}
 
 		case "send_text":
-			if err := hub.SendText(msg.Session, msg.Text); err != nil {
+			if err := hub.SendTextWith(msg.Session, msg.Text, msg.Enter, msg.UnlessWaiting); errors.Is(err, errSessionWaiting) {
+				writeError(ctx, conn, "session_waiting", err.Error())
+			} else if err != nil {
 				writeError(ctx, conn, "send_text_failed", err.Error())
 			}
 
@@ -316,11 +336,16 @@ func HandleClient(ctx context.Context, conn *websocket.Conn, hub *Hub, authentic
 	}
 }
 
-// rewriteEnvFile atomically updates CONTINUUM_TOKEN in /etc/continuum/env,
-// preserving all other lines (comments, blank lines, other KEY=VALUE pairs).
-func rewriteEnvFile(newToken string) error {
-	const envPath = "/etc/continuum/env"
+// envPath is the service's environment file. A variable for tests.
+var envPath = "/etc/continuum/env"
 
+// rewriteEnvFile updates CONTINUUM_TOKEN in the environment file, preserving all
+// other lines (comments, blank lines, other KEY=VALUE pairs).
+//
+// It writes over the file in place: the relay owns the file but not its directory,
+// where it cannot make a temporary one to rename. One token replaces another of the
+// same length, so the one write leaves no moment with a shorter file.
+func rewriteEnvFile(newToken string) error {
 	data, err := os.ReadFile(envPath)
 	if err != nil {
 		return err
@@ -344,11 +369,19 @@ func rewriteEnvFile(newToken string) error {
 		}
 	}
 
-	tmp := envPath + ".tmp"
-	if err := os.WriteFile(tmp, []byte(strings.Join(lines, "\n")), 0600); err != nil {
+	updated := []byte(strings.Join(lines, "\n"))
+	f, err := os.OpenFile(envPath, os.O_WRONLY, 0)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, envPath)
+	_, err = f.Write(updated)
+	if err == nil {
+		err = f.Truncate(int64(len(updated)))
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	return errors.Join(err, f.Close())
 }
 
 func writeError(ctx context.Context, conn *websocket.Conn, code, message string) {
@@ -357,12 +390,27 @@ func writeError(ctx context.Context, conn *websocket.Conn, code, message string)
 		"code":    code,
 		"message": message,
 	})
-	_ = conn.Write(ctx, websocket.MessageText, data)
+	_ = writeText(ctx, conn, data)
+}
+
+// writeText sends one message. A client that has stopped reading is cut off after writeTimeout.
+func writeText(ctx context.Context, conn *websocket.Conn, data []byte) error {
+	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	defer cancel()
+	return conn.Write(ctx, websocket.MessageText, data)
+}
+
+// jsonText is v as JSON with "<", ">" and "&" left as they are, not as six bytes each.
+func jsonText(v any) []byte {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n"))
 }
 
 func writeJSON(ctx context.Context, conn *websocket.Conn, v any) {
-	data, _ := json.Marshal(v)
-	_ = conn.Write(ctx, websocket.MessageText, data)
+	_ = writeText(ctx, conn, jsonText(v))
 }
 
 // projectPath resolves a project name from list_projects to its folder. Only names the relay itself

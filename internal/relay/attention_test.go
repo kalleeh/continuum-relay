@@ -19,7 +19,7 @@ func TestAttentionSteps(t *testing.T) {
 		{"finishes after real work", []string{StateIdle, StateWorking, StateWorking, StateDone, StateDone}, []attentionEvent{attentionNone, attentionNone, attentionNone, attentionFinished, attentionNone}},
 		{"a one-poll blip is not finishing", []string{StateIdle, StateWorking, StateDone}, []attentionEvent{attentionNone, attentionNone, attentionNone}},
 		{"done to idle says nothing", []string{StateDone, StateIdle, StateDone}, []attentionEvent{attentionNone, attentionNone, attentionNone}},
-		{"working to idle says nothing", []string{StateIdle, StateWorking, StateWorking, StateIdle}, []attentionEvent{attentionNone, attentionNone, attentionNone, attentionNone}},
+		{"working to idle is finishing with a reply longer than the screen", []string{StateIdle, StateWorking, StateWorking, StateIdle, StateDone}, []attentionEvent{attentionNone, attentionNone, attentionNone, attentionFinished, attentionNone}},
 	}
 	for _, c := range cases {
 		var a attention

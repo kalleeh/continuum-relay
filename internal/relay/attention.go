@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sort"
 	"strings"
@@ -46,7 +47,8 @@ func (a *attention) step(now string) attentionEvent {
 		return attentionNone
 	case now == StateWaiting && prev != StateWaiting:
 		return attentionAsked
-	case now == StateDone && prev == StateWorking && worked >= 2:
+	case (now == StateDone || now == StateIdle) && prev == StateWorking && worked >= 2:
+		// Idle too: a reply longer than the screen has no first line left to recognise it by.
 		return attentionFinished
 	}
 	return attentionNone
@@ -72,6 +74,9 @@ const maxGlance = 12
 
 // glancePayload wraps the list the way the Watch app reads it.
 func glancePayload(entries []glanceEntry) map[string]any {
+	if entries == nil {
+		entries = []glanceEntry{} // JSON [], which the Watch can read; it cannot read null
+	}
 	if len(entries) > maxGlance {
 		entries = entries[:maxGlance]
 	}
@@ -106,7 +111,9 @@ func (h *Hub) sendGlance(entries []glanceEntry) {
 	for _, tok := range tokens {
 		tok := tok
 		go func() {
-			if err := h.apnsClient.SendBackground(tok, ".watchkitapp", "ghost-glance", payload); err != nil {
+			if err := h.apnsClient.SendBackground(tok, ".watchkitapp", "ghost-glance", payload); errors.Is(err, apns.ErrTokenInvalid) {
+				h.dropDevice(tok)
+			} else if err != nil {
 				slog.Warn("glance push failed", "err", err, "token_suffix", tok[max(0, len(tok)-8):])
 			}
 		}()
@@ -148,7 +155,11 @@ func (h *Hub) RunAttention(ctx context.Context, poll time.Duration) {
 				ev   attentionEvent
 			}
 			var events []event
-			for _, rec := range h.ListSessions() {
+			found, err := discoverTmux()
+			if err != nil {
+				continue // tmux did not answer: that is not the same as every session being gone
+			}
+			for _, rec := range mergeDiscovered(h.relayRecords(), found) {
 				if !watchesAttention(rec) {
 					continue
 				}

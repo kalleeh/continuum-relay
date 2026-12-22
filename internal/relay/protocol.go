@@ -17,9 +17,11 @@ var ProtocolFeatures = []string{
 	"send_key",
 	"send_text",
 	"capture_screen",
-	"styled_screen",  // capture_screen with styled:true: state, chrome as data, colours
-	"screen_history", // capture_screen with history:N: scrollback
-	"list_status",    // list_sessions with status:true: the working/idle snapshot
+	"styled_screen",     // capture_screen with styled:true: state, chrome as data, colours
+	"screen_history",    // capture_screen with history:N: scrollback
+	"send_text_enter",   // send_text with enter:true and unless_waiting:true
+	"unregister_device", // unregister_device: no more pushes to that token
+	"list_status",       // list_sessions with status:true: the working/idle snapshot
 }
 
 func helloMessage() map[string]any {

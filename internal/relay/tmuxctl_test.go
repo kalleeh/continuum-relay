@@ -1,9 +1,6 @@
 package relay
 
 import (
-	"context"
-	"os"
-	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
@@ -67,25 +64,13 @@ func TestSendKeyRejectsBadInput(t *testing.T) {
 // End to end against a real tmux server on a private socket: keys sent through
 // the Hub arrive in the pane, and the pane's text comes back.
 func TestSendKeyAndCaptureAgainstTmux(t *testing.T) {
-	if _, err := exec.LookPath("tmux"); err != nil {
-		t.Skip("tmux not installed")
-	}
-	// A short path: tmux's socket path has a tight length limit that t.TempDir() exceeds on macOS.
-	sockDir, err := os.MkdirTemp("/tmp", "cxt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(sockDir) })
-	t.Setenv("TMUX_TMPDIR", sockDir)
-	t.Setenv("TMUX", "")
-	ctx := context.Background()
+	ctx := privateTmux(t)
 	run := func(args ...string) {
 		t.Helper()
 		if out, err := tmuxCommand(ctx, args...).CombinedOutput(); err != nil {
 			t.Fatalf("tmux %v: %v: %s", args, err, out)
 		}
 	}
-	t.Cleanup(func() { _ = tmuxCommand(ctx, "kill-server").Run() })
 
 	// `cat -v` echoes each key as visible text: Up is ^[[A, Down ^[[B, Escape ^[.
 	run("new-session", "-d", "-s", "cx-flat", "-x", "80", "-y", "24", "cat -v")
@@ -191,26 +176,15 @@ func TestLatestActivity(t *testing.T) {
 // Output in a background window must advance the session's last activity:
 // that is the only signal that an unattended agent is working.
 func TestDiscoveryActivityFollowsPaneOutput(t *testing.T) {
-	if _, err := exec.LookPath("tmux"); err != nil {
-		t.Skip("tmux not installed")
-	}
 	outputActivity = true // opt-in (CONTINUUM_OUTPUT_ACTIVITY=1)
 	t.Cleanup(func() { outputActivity = false })
-	sockDir, err := os.MkdirTemp("/tmp", "cxt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(sockDir) })
-	t.Setenv("TMUX_TMPDIR", sockDir)
-	t.Setenv("TMUX", "")
-	ctx := context.Background()
+	ctx := privateTmux(t)
 	run := func(args ...string) {
 		t.Helper()
 		if out, err := tmuxCommand(ctx, args...).CombinedOutput(); err != nil {
 			t.Fatalf("tmux %v: %v: %s", args, err, out)
 		}
 	}
-	t.Cleanup(func() { _ = tmuxCommand(ctx, "kill-server").Run() })
 
 	run("new-session", "-d", "-s", "quiet", "-x", "80", "-y", "24", "cat")
 	run("new-session", "-d", "-s", "busy", "-x", "80", "-y", "24", "cat")
@@ -241,21 +215,10 @@ func TestDiscoveryActivityFollowsPaneOutput(t *testing.T) {
 // By default nothing changes for existing clients: activity follows the session's own timestamp, so output
 // in a background window does not make the session look busy.
 func TestDiscoveryActivityDefaultIgnoresPaneOutput(t *testing.T) {
-	if _, err := exec.LookPath("tmux"); err != nil {
-		t.Skip("tmux not installed")
-	}
 	if outputActivity {
 		t.Skip("CONTINUUM_OUTPUT_ACTIVITY is set")
 	}
-	sockDir, err := os.MkdirTemp("/tmp", "cxt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(sockDir) })
-	t.Setenv("TMUX_TMPDIR", sockDir)
-	t.Setenv("TMUX", "")
-	ctx := context.Background()
-	t.Cleanup(func() { _ = tmuxCommand(ctx, "kill-server").Run() })
+	ctx := privateTmux(t)
 	for _, args := range [][]string{
 		{"new-session", "-d", "-s", "busy", "-x", "80", "-y", "24", "cat"},
 		{"new-window", "-t", "busy", "-n", "agent", "while true; do date; sleep 0.5; done"},

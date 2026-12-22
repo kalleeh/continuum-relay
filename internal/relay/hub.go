@@ -1,7 +1,6 @@
 package relay
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +30,7 @@ type Hub struct {
 	tokenMu      sync.Mutex
 	deviceTokens []string
 	watchTokens  map[string]bool // which of deviceTokens belong to the Watch app (its own APNs topic)
+	tokenFile    string          // where they are kept across a restart; "" keeps them in memory only
 	apnsClient   *apns.Client    // nil if APNs not configured
 
 	// Per-session Live Activity push tokens (session name → APNs activity token),
@@ -81,21 +82,27 @@ func (h *Hub) UnregisterClient(clientID string) {
 
 func (h *Hub) ListSessions() []SessionRecord {
 	// Snapshot relay-managed sessions under the lock, then release it BEFORE
-	// shelling out to tmux. discoverTmuxSessions runs `su - <user> -c tmux …`,
+	// shelling out to tmux. discoverTmuxSessions runs tmux,
 	// which can hang (e.g. wg0 contention on this host); holding h.mu across it
 	// would block every CreateSession/DeleteSession (write lock) indefinitely
 	// and wedge all clients, since SessionListJSON is on the hot path.
+	relayRecords := h.relayRecords()
+
+	// Discover tmux sessions not managed by the relay (no lock held).
+	return mergeDiscovered(relayRecords, discoverTmuxSessions())
+}
+
+// relayRecords is a copy of the records of the sessions the relay manages.
+func (h *Hub) relayRecords() []SessionRecord {
 	h.mu.RLock()
+	defer h.mu.RUnlock()
 	relayRecords := make([]SessionRecord, 0, len(h.sessions))
 	for _, s := range h.sessions {
 		rec := s.GetRecord()
 		rec.Source = "relay"
 		relayRecords = append(relayRecords, rec)
 	}
-	h.mu.RUnlock()
-
-	// Discover tmux sessions not managed by the relay (no lock held).
-	return mergeDiscovered(relayRecords, discoverTmuxSessions())
+	return relayRecords
 }
 
 // mergeDiscovered appends discovered ("system") tmux sessions to the relay's
@@ -194,7 +201,11 @@ func tmuxSocketDir() string {
 	if runtime.GOOS != "linux" {
 		return ""
 	}
-	if uid := os.Getuid(); uid > 0 {
+	uid := os.Getuid()
+	if u := tmuxUser(); u != nil {
+		uid = u.uid
+	}
+	if uid > 0 {
 		dir := fmt.Sprintf("/run/user/%d", uid)
 		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
 			return dir
@@ -206,9 +217,13 @@ func tmuxSocketDir() string {
 // discoverTmuxSessions runs `tmux list-sessions` and returns records for
 // sessions not managed by the relay. These are marked with Source="system".
 func discoverTmuxSessions() []SessionRecord {
-	// When running as root (LaunchDaemon), tmux connects to root's server by default.
-	// We need to query the actual user's tmux server instead.
-	// Bound the whole discovery: `su`/`tmux` can hang (wg0 contention, a wedged
+	records, _ := discoverTmux() // the failure is logged there
+	return records
+}
+
+// discoverTmux is discoverTmuxSessions for callers that must tell "no sessions" from "tmux did not answer".
+func discoverTmux() ([]SessionRecord, error) {
+	// Bound the whole discovery: tmux can hang (wg0 contention, a wedged
 	// tmux server). A timeout means a stuck tmux yields an empty session list
 	// rather than blocking the caller (ListSessions) forever.
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -229,12 +244,13 @@ func discoverTmuxSessions() []SessionRecord {
 	cmd := tmuxDiscoveryCommand(ctx, format)
 	out, err := cmd.Output()
 	if err != nil {
-		// "no server running" is the normal no-sessions case, not a fault.
+		// No server is the normal no-sessions case, not a fault.
 		var ee *exec.ExitError
-		if !errors.As(err, &ee) || !bytes.Contains(ee.Stderr, []byte("no server running")) {
-			slog.Warn("tmux discovery failed", "err", err)
+		if errors.As(err, &ee) && tmuxGone(string(ee.Stderr)) {
+			return nil, nil
 		}
-		return nil
+		slog.Warn("tmux discovery failed", "err", err)
+		return nil, err
 	}
 	var records []SessionRecord
 	var unparseable int
@@ -287,7 +303,7 @@ func discoverTmuxSessions() []SessionRecord {
 		slog.Warn("tmux discovery dropped unparseable lines; check the tmux -F separator and the relay's locale",
 			"dropped", unparseable, "kept", len(records))
 	}
-	return records
+	return records, nil
 }
 
 func validateWorkingDir(dir string) error {
@@ -391,11 +407,11 @@ func (h *Hub) StatusSnapshot() [][]byte {
 func (h *Hub) RegisterDevice(token string, watch bool) {
 	h.tokenMu.Lock()
 	defer h.tokenMu.Unlock()
-	for _, t := range h.deviceTokens {
-		if t == token {
-			return // already registered
-		}
+	if slices.Contains(h.deviceTokens, token) && h.watchTokens[token] == watch {
+		return // already registered
 	}
+	h.removeDeviceLocked(token) // under the other platform
+	defer h.saveTokensLocked()
 	if len(h.deviceTokens) >= maxDeviceTokens {
 		// Drop the oldest token to make room
 		delete(h.watchTokens, h.deviceTokens[0])
@@ -409,6 +425,31 @@ func (h *Hub) RegisterDevice(token string, watch bool) {
 		h.watchTokens[token] = true
 	}
 	slog.Info("device registered for push", "watch", watch, "token_suffix", token[max(0, len(token)-8):])
+}
+
+// UnregisterDevice forgets a device token, a phone's or a watch's: no more pushes to it.
+func (h *Hub) UnregisterDevice(token string) {
+	h.dropDevice(token)
+	slog.Info("device unregistered from push", "token_suffix", token[max(0, len(token)-8):])
+}
+
+// dropDevice removes a token, because the client asked or because APNs says it is dead.
+func (h *Hub) dropDevice(token string) {
+	h.tokenMu.Lock()
+	defer h.tokenMu.Unlock()
+	if h.removeDeviceLocked(token) {
+		h.saveTokensLocked()
+	}
+}
+
+func (h *Hub) removeDeviceLocked(token string) bool {
+	i := slices.Index(h.deviceTokens, token)
+	if i < 0 {
+		return false
+	}
+	h.deviceTokens = slices.Delete(h.deviceTokens, i, i+1)
+	delete(h.watchTokens, token)
+	return true
 }
 
 // hasDeviceTokens says whether anything has asked for pushes.
@@ -464,7 +505,7 @@ func (h *Hub) pushLiveActivity(name string, status SessionStatus, lastActivity t
 	contentState := map[string]any{
 		"status":         statusDisplayLabel(status),
 		"isRunning":      status == StatusRunning,
-		"lastActivityAt": lastActivity.UTC().Format(time.RFC3339),
+		"lastActivityAt": appleTime(lastActivity),
 	}
 	go func() {
 		// 8h stale window: the activity self-ticks its timer, so even if no
@@ -472,7 +513,9 @@ func (h *Hub) pushLiveActivity(name string, status SessionStatus, lastActivity t
 		if err := h.apnsClient.SendLiveActivity(token, contentState, 8*time.Hour); err != nil {
 			if strings.Contains(err.Error(), "410") {
 				h.activityMu.Lock()
-				delete(h.activityTokens, name)
+				if h.activityTokens[name] == token { // not one registered since
+					delete(h.activityTokens, name)
+				}
 				h.activityMu.Unlock()
 				slog.Info("dropped stale live-activity token", "session", name)
 			} else {
@@ -480,6 +523,12 @@ func (h *Hub) pushLiveActivity(name string, status SessionStatus, lastActivity t
 			}
 		}
 	}()
+}
+
+// appleTime is t in seconds since 2001-01-01 UTC: how ActivityKit decodes a Date in a content-state.
+func appleTime(t time.Time) int64 {
+	const appleEpoch = 978307200 // 2001-01-01 00:00:00 UTC, in Unix time
+	return t.Unix() - appleEpoch
 }
 
 // statusDisplayLabel maps a relay status to the human label the iOS widget shows.
@@ -497,11 +546,35 @@ func statusDisplayLabel(s SessionStatus) string {
 }
 
 // SessionActivitySnapshot returns the current session→last-activity map from
-// tmux, for the detector to classify. Reuses discoverTmuxSessions' parsing.
-func SessionActivitySnapshot() map[string]time.Time {
+// tmux, for the detector to classify, under the names ListSessions gives.
+func (h *Hub) SessionActivitySnapshot() (map[string]time.Time, error) {
+	found, err := discoverTmux()
+	if err != nil {
+		return nil, err
+	}
+	return activityByName(h.relayRecords(), found), nil
+}
+
+// activityByName is each listed session's last activity. A session the relay manages runs in a tmux
+// session of another name: cx-<name>, or cx-<project>, whose activity all the project's agents share.
+func activityByName(relayRecords, discovered []SessionRecord) map[string]time.Time {
+	byTmuxName := make(map[string]time.Time, len(discovered))
+	for _, rec := range discovered {
+		byTmuxName[rec.Name] = rec.LastActivity
+	}
 	out := make(map[string]time.Time)
-	for _, rec := range discoverTmuxSessions() {
-		out[rec.Name] = rec.LastActivity
+	for _, rec := range mergeDiscovered(relayRecords, discovered) {
+		if rec.Source != "relay" {
+			out[rec.Name] = rec.LastActivity
+			continue
+		}
+		last, ok := byTmuxName["cx-"+rec.Project]
+		if rec.Project == "" || !ok {
+			last, ok = byTmuxName["cx-"+rec.Name]
+		}
+		if ok {
+			out[rec.Name] = last
+		}
 	}
 	return out
 }
@@ -523,7 +596,11 @@ func (h *Hub) RunDetector(ctx context.Context, poll, idleAfter time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			for _, ch := range tracker.Update(time.Now(), SessionActivitySnapshot()) {
+			activity, err := h.SessionActivitySnapshot()
+			if err != nil {
+				continue // tmux did not answer: keep what is known rather than forget every session
+			}
+			for _, ch := range tracker.Update(time.Now(), activity) {
 				h.PublishStatus(ch.Name, statusFromState(ch.State), ch.LastActivity)
 			}
 		}
@@ -598,16 +675,8 @@ func (h *Hub) sendAlert(alert apns.Alert) {
 				return
 			}
 			if errors.Is(err, apns.ErrTokenInvalid) {
-				h.tokenMu.Lock()
-				for i, t := range h.deviceTokens {
-					if t == tok {
-						h.deviceTokens = append(h.deviceTokens[:i], h.deviceTokens[i+1:]...)
-						delete(h.watchTokens, tok)
-						slog.Info("removed dead APNs device token", "token_suffix", tok[max(0, len(tok)-8):])
-						break
-					}
-				}
-				h.tokenMu.Unlock()
+				h.dropDevice(tok)
+				slog.Info("removed dead APNs device token", "token_suffix", tok[max(0, len(tok)-8):])
 				return
 			}
 			slog.Warn("APNs alert failed", "err", err, "token_suffix", tok[max(0, len(tok)-8):])

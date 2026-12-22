@@ -1,9 +1,7 @@
 package relay
 
 import (
-	"context"
 	"os"
-	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -50,23 +48,12 @@ func TestStartSessionRejectsBadInput(t *testing.T) {
 }
 
 func TestStartAndEndSessionAgainstTmux(t *testing.T) {
-	if _, err := exec.LookPath("tmux"); err != nil {
-		t.Skip("tmux not installed")
-	}
-	sockDir, err := os.MkdirTemp("/tmp", "cxs")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(sockDir) })
-	t.Setenv("TMUX_TMPDIR", sockDir)
-	t.Setenv("TMUX", "")
-	ctx := context.Background()
-	t.Cleanup(func() { _ = tmuxCommand(ctx, "kill-server").Run() })
+	ctx := privateTmux(t)
 	exists := func(name string) bool { return tmuxCommand(ctx, "has-session", "-t", "="+name).Run() == nil }
 
 	workDir := t.TempDir()
 	if !strings.HasPrefix(workDir, "/var/") && !strings.HasPrefix(workDir, "/tmp/") && !strings.HasPrefix(workDir, "/home/") {
-		workDir = sockDir // macOS temp dirs live under /var/folders; fall back to an allowed path
+		workDir = os.Getenv("TMUX_TMPDIR") // macOS temp dirs live under /var/folders; fall back to an allowed path
 	}
 	h := NewHub(nil)
 	if err := h.StartSession("fresh", workDir, "terminal", false); err != nil {

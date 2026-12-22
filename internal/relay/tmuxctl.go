@@ -6,8 +6,16 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
+
+	"github.com/continuum-app/continuum-relay/internal/sysinfo"
+	"github.com/continuum-app/continuum-relay/internal/terminal"
 )
 
 // Remote control of a session's TUI for clients without a terminal (the
@@ -34,14 +42,103 @@ const (
 
 // tmuxCommand builds a tmux invocation that reaches the user's tmux server and
 // uses a UTF-8 locale (see tmuxDiscoveryCommand for why both matter).
+//
+// The relay's secrets are left out of its environment, as for a PTY: the command
+// may start the tmux server, which passes what it was given to every session.
 func tmuxCommand(ctx context.Context, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "tmux", args...)
-	env := append(os.Environ(), "LC_ALL=C.UTF-8")
+	return asTmuxUser(exec.CommandContext(ctx, "tmux", args...))
+}
+
+// tmuxStartCommand is tmuxCommand for one that may start the tmux server: that then runs outside
+// the relay's own cgroup, as a PTY's does, so that restarting the relay does not end every session.
+func tmuxStartCommand(ctx context.Context, args ...string) *exec.Cmd {
+	full, scoped := terminal.UserScope(append([]string{"tmux"}, args...))
+	cmd := asTmuxUser(exec.CommandContext(ctx, full[0], full[1:]...))
+	if scoped && os.Getenv("XDG_RUNTIME_DIR") == "" { // how systemd-run finds the user's manager
+		uid := os.Getuid()
+		if u := tmuxUser(); u != nil {
+			uid = u.uid
+		}
+		cmd.Env = append(cmd.Env, fmt.Sprintf("XDG_RUNTIME_DIR=/run/user/%d", uid))
+	}
+	return cmd
+}
+
+func asTmuxUser(cmd *exec.Cmd) *exec.Cmd {
+	env := append(terminal.StripSecrets(os.Environ()), "LC_ALL=C.UTF-8")
 	if dir := tmuxSocketDir(); dir != "" {
 		env = append(env, "TMUX_TMPDIR="+dir)
 	}
+	if u := tmuxUser(); u != nil {
+		env = append(env, "HOME="+u.home)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(u.uid), Gid: uint32(u.gid)}}
+	}
 	cmd.Env = env
 	return cmd
+}
+
+type tmuxOwner struct {
+	uid, gid int
+	home     string
+}
+
+// tmuxUser is who the sessions belong to when the relay itself runs as root (the macOS LaunchDaemon):
+// the user PTYs run as. As root, tmux would talk to root's server, and start agents as root. Nil when
+// the relay already runs as an ordinary user.
+var tmuxUser = sync.OnceValue(func() *tmuxOwner {
+	if os.Getuid() != 0 {
+		return nil
+	}
+	name := os.Getenv("CONTINUUM_USER")
+	if name == "" {
+		name = sysinfo.Detect().User
+	}
+	u, err := user.Lookup(name)
+	if err != nil {
+		return nil
+	}
+	uid, _ := strconv.Atoi(u.Uid)
+	gid, _ := strconv.Atoi(u.Gid)
+	if uid <= 0 {
+		return nil
+	}
+	return &tmuxOwner{uid: uid, gid: gid, home: u.HomeDir}
+})
+
+// tmuxGone says whether what tmux printed means that there is no such session or window, or no server at all.
+func tmuxGone(output string) bool {
+	return strings.Contains(output, "can't find") || strings.Contains(output, "no server running") ||
+		strings.Contains(output, "error connecting") && strings.Contains(output, "No such file")
+}
+
+// tmuxPane is one pane of a tmux session.
+type tmuxPane struct {
+	window, name string // the window's id ("@3") and name
+	pid          int
+	cwd          string // the folder the tmux session was started in
+}
+
+// tmuxPanes lists every pane of a tmux session; none if there is no such session. Windows are matched on
+// the names listed here, because tmux takes a name like "0" for the number of a window.
+func tmuxPanes(ctx context.Context, session string) ([]tmuxPane, error) {
+	out, err := tmuxCommand(ctx, "list-panes", "-s", "-t", "="+session+":", "-F",
+		"#{window_id}\t#{pane_pid}\t#{window_name}\t#{session_path}").CombinedOutput()
+	if err != nil {
+		if tmuxGone(string(out)) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("tmux: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	var panes []tmuxPane
+	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
+		f := strings.SplitN(line, "\t", 4)
+		if len(f) < 4 {
+			continue
+		}
+		pid, _ := strconv.Atoi(f[1])
+		panes = append(panes, tmuxPane{window: f[0], pid: pid, name: f[2], cwd: f[3]})
+	}
+	return panes, nil
 }
 
 // tmuxTargets returns the tmux targets a session name may live at, most
@@ -78,6 +175,15 @@ func (h *Hub) runOnSession(name string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	for _, target := range h.tmuxTargetsFor(name) {
+		if session, isWindow := strings.CutSuffix(target, ":="+name); isWindow && strings.Trim(name, "0123456789") == "" {
+			// all digits: tmux would take it for a window's number
+			panes, _ := tmuxPanes(ctx, strings.TrimPrefix(session, "="))
+			i := slices.IndexFunc(panes, func(p tmuxPane) bool { return p.name == name })
+			if i < 0 {
+				continue
+			}
+			target = panes[i].window
+		}
 		resolved := make([]string, len(args))
 		for i, a := range args {
 			if a == "{target}" {
@@ -121,9 +227,40 @@ func (h *Hub) SendText(name, text string) error {
 			return errors.New("text contains control characters")
 		}
 	}
+	if strings.HasSuffix(text, ";") { // which tmux takes for the end of the command, unless escaped
+		text = text[:len(text)-1] + `\;`
+	}
 	// -l: literal, never looked up as key names. "--": text starting with "-" is not an option.
 	_, err := h.runOnSession(name, "send-keys", "-l", "-t", "{target}", "--", text)
 	return err
+}
+
+var errSessionWaiting = errors.New("the session is waiting for an answer")
+
+// enterDelay is left between the text and Enter: an agent that reads both at once takes them for a paste, and
+// the Enter for a new line in it.
+const enterDelay = 100 * time.Millisecond
+
+// SendTextWith is SendText, then Enter if asked for and only if the text was typed. With unlessWaiting nothing
+// is typed into a session that is asking something, where it could pick an answer.
+func (h *Hub) SendTextWith(name, text string, enter, unlessWaiting bool) error {
+	if unlessWaiting {
+		screen, err := h.captureStyledNow(name, 0)
+		if err != nil {
+			return err
+		}
+		if screen.State == StateWaiting {
+			return errSessionWaiting
+		}
+	}
+	if err := h.SendText(name, text); err != nil || !enter {
+		return err
+	}
+	time.Sleep(enterDelay)
+	if err := h.SendKey(name, "enter"); err != nil {
+		return fmt.Errorf("typed, but Enter was not pressed: %w", err)
+	}
+	return nil
 }
 
 // CaptureScreen returns the last non-empty lines currently visible in the
