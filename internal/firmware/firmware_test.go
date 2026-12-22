@@ -96,3 +96,18 @@ func TestOtherPathsAndMethods(t *testing.T) {
 		t.Errorf("post: %d", rec.Code)
 	}
 }
+
+// The version is a second file, so it can arrive after the image has been asked about.
+func TestVersionPublishedAfterTheImage(t *testing.T) {
+	dir := t.TempDir()
+	h := Handler(dir)
+	publish(t, dir, "v1", []byte("old"))
+	get(h, "/firmware/manifest")
+	os.WriteFile(filepath.Join(dir, ImageName), []byte("newer image"), 0o644)
+	get(h, "/firmware/manifest")
+	os.WriteFile(filepath.Join(dir, VersionName), []byte("v2\n"), 0o644)
+	var m Manifest
+	if err := json.Unmarshal(get(h, "/firmware/manifest").Body.Bytes(), &m); err != nil || m.Version != "v2" || m.Size != 11 {
+		t.Errorf("%+v %v", m, err)
+	}
+}

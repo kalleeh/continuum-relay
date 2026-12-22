@@ -33,9 +33,9 @@ type Manifest struct {
 }
 
 type cached struct {
-	mod      time.Time
-	size     int64
-	manifest Manifest
+	mod    time.Time
+	size   int64
+	sha256 string
 }
 
 type server struct {
@@ -90,10 +90,17 @@ func (s *server) manifest() (Manifest, error) {
 	if err != nil || st.IsDir() {
 		return Manifest{}, os.ErrNotExist
 	}
+	// Read every time, not cached with the hash: it is a second file, published after the image.
+	version, _ := os.ReadFile(filepath.Join(s.dir, VersionName))
+	m := Manifest{Version: strings.TrimSpace(string(version)), Size: st.Size()}
+	if m.Version == "" {
+		return Manifest{}, os.ErrNotExist // an image without a version cannot be compared with the running one
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.c.manifest.SHA256 != "" && s.c.mod.Equal(st.ModTime()) && s.c.size == st.Size() {
-		return s.c.manifest, nil
+	if s.c.sha256 != "" && s.c.mod.Equal(st.ModTime()) && s.c.size == st.Size() {
+		m.SHA256 = s.c.sha256
+		return m, nil
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -104,11 +111,7 @@ func (s *server) manifest() (Manifest, error) {
 	if _, err := io.Copy(h, f); err != nil {
 		return Manifest{}, err
 	}
-	version, _ := os.ReadFile(filepath.Join(s.dir, VersionName))
-	m := Manifest{Version: strings.TrimSpace(string(version)), Size: st.Size(), SHA256: hex.EncodeToString(h.Sum(nil))}
-	if m.Version == "" {
-		return Manifest{}, os.ErrNotExist // an image without a version cannot be compared with the running one
-	}
-	s.c = cached{mod: st.ModTime(), size: st.Size(), manifest: m}
+	m.SHA256 = hex.EncodeToString(h.Sum(nil))
+	s.c = cached{mod: st.ModTime(), size: st.Size(), sha256: m.SHA256}
 	return m, nil
 }
