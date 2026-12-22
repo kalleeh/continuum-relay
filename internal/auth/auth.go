@@ -91,6 +91,13 @@ func (a *Authenticator) UpdateToken(newToken string) {
 	a.token = newToken
 }
 
+// Token is the token currently accepted, for handing to a newly added peer.
+func (a *Authenticator) Token() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.token
+}
+
 func extractBearer(header string) string {
 	const prefix = "Bearer "
 	if len(header) > len(prefix) && header[:len(prefix)] == prefix {

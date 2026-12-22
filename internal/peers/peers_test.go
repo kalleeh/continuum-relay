@@ -75,7 +75,7 @@ AllowedIPs = 10.100.0.2/32
 PublicKey = ApDvjf/jZ/NiBvLyupp4bdZExhU0Q58oAvDFXJ4eFXA=
 AllowedIPs = 10.100.0.3/32
 `
-	mgr := NewManager(writeConf(t, conf), "1.2.3.4", "deadbeef", nil)
+	mgr := NewManager(writeConf(t, conf), "1.2.3.4", func() string { return "deadbeef" }, nil)
 
 	peers, err := mgr.List()
 	if err != nil {
@@ -108,7 +108,7 @@ AllowedIPs = 10.100.0.2/32
 PublicKey = ApDvjf/jZ/NiBvLyupp4bdZExhU0Q58oAvDFXJ4eFXA=
 AllowedIPs = 10.100.0.3/32
 `
-	mgr := NewManager(writeConf(t, conf), "1.2.3.4", "deadbeef", nil)
+	mgr := NewManager(writeConf(t, conf), "1.2.3.4", func() string { return "deadbeef" }, nil)
 
 	peers, err := mgr.List()
 	if err != nil {
@@ -136,7 +136,7 @@ AllowedIPs = 10.100.0.3/32
 PublicKey = QRIdBPkHad9zkP3KahFo0HG5ExBtDhZKvglgb354pmg=
 AllowedIPs = 10.100.0.4/32
 `
-	mgr := NewManager(writeConf(t, conf), "1.2.3.4", "deadbeef", nil)
+	mgr := NewManager(writeConf(t, conf), "1.2.3.4", func() string { return "deadbeef" }, nil)
 
 	peers, err := mgr.List()
 	if err != nil {
@@ -158,7 +158,7 @@ func TestAddThenList_PreservesName(t *testing.T) {
 	conf := interfaceBlock
 	path := writeConf(t, conf)
 	dev := &fakeLiveDevice{}
-	mgr := NewManager(path, "1.2.3.4", "deadbeef", dev)
+	mgr := NewManager(path, "1.2.3.4", func() string { return "deadbeef" }, dev)
 
 	if _, err := mgr.Add("test-laptop"); err != nil {
 		t.Fatalf("Add: %v", err)
@@ -189,7 +189,7 @@ func TestAdd_RejectsInjectionInName(t *testing.T) {
 	conf := interfaceBlock
 	path := writeConf(t, conf)
 	dev := &fakeLiveDevice{}
-	mgr := NewManager(path, "1.2.3.4", "deadbeef", dev)
+	mgr := NewManager(path, "1.2.3.4", func() string { return "deadbeef" }, dev)
 
 	bad := []string{
 		"ipad\nAllowedIPs = 0.0.0.0/0",
@@ -223,7 +223,7 @@ AllowedIPs = 10.100.0.2/32
 `
 	path := writeConf(t, conf)
 	dev := &fakeLiveDevice{}
-	mgr := NewManager(path, "1.2.3.4", "deadbeef", dev)
+	mgr := NewManager(path, "1.2.3.4", func() string { return "deadbeef" }, dev)
 
 	if err := mgr.Remove(1); err != nil {
 		t.Fatalf("Remove: %v", err)
@@ -255,7 +255,7 @@ AllowedIPs = 10.100.0.2/32
 `
 	path := writeConf(t, conf)
 	dev := &fakeLiveDevice{rmErr: errors.New("uapi unavailable")}
-	mgr := NewManager(path, "1.2.3.4", "deadbeef", dev)
+	mgr := NewManager(path, "1.2.3.4", func() string { return "deadbeef" }, dev)
 
 	if err := mgr.Remove(1); err == nil {
 		t.Fatalf("Remove with failing live device should have errored")
@@ -273,7 +273,7 @@ AllowedIPs = 10.100.0.2/32
 func TestAdd_RollsBackOnLiveFailure(t *testing.T) {
 	path := writeConf(t, interfaceBlock)
 	dev := &fakeLiveDevice{addErr: errors.New("uapi unavailable")}
-	mgr := NewManager(path, "1.2.3.4", "deadbeef", dev)
+	mgr := NewManager(path, "1.2.3.4", func() string { return "deadbeef" }, dev)
 
 	if _, err := mgr.Add("test"); err == nil {
 		t.Fatalf("Add with failing live device should have errored")
@@ -299,5 +299,20 @@ func TestShortKey(t *testing.T) {
 		if got := shortKey(in); got != want {
 			t.Errorf("shortKey(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// rotate_token changes the token while the relay runs; a peer added afterwards must get the new one.
+func TestAddHandsOutTheCurrentToken(t *testing.T) {
+	conf := "[Interface]\nPrivateKey = " + strings.Repeat("A", 43) + "=\nAddress = 10.100.0.1/24\nListenPort = 51820\n"
+	token := "old"
+	mgr := NewManager(writeConf(t, conf), "1.2.3.4", func() string { return token }, nil)
+	token = "rotated"
+	res, err := mgr.Add("ipad")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(res.QRPayload), `"authToken":"rotated"`) {
+		t.Error("the QR payload does not carry the current token")
 	}
 }

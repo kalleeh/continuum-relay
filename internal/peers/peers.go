@@ -55,7 +55,7 @@ type Manager struct {
 	iface      string
 	serverIP   string
 	publicIP   string
-	authToken  string
+	authToken  func() string // asked each time: rotate_token changes it
 	serverPort int
 	device     LiveDevice // nil in tests; non-nil in production
 }
@@ -65,7 +65,7 @@ type Manager struct {
 // `device` is the live WireGuard interface to keep in sync. In production
 // pass the relay's `*wg.Server`; in unit tests pass nil and the manager
 // will skip live updates.
-func NewManager(confPath, publicIP, authToken string, device LiveDevice) *Manager {
+func NewManager(confPath, publicIP string, authToken func() string, device LiveDevice) *Manager {
 	return &Manager{
 		confPath:   confPath,
 		iface:      "wg0",
@@ -190,7 +190,7 @@ func (m *Manager) Add(name string) (*AddResult, error) {
 		"wgClientAddress":    clientIP + "/24",
 		"wgDNS":              "1.1.1.1",
 		"wgKeepalive":        25,
-		"authToken":          m.authToken,
+		"authToken":          m.authToken(),
 		"ttydPort":           7681,
 		"relayPort":          7682,
 	}

@@ -201,9 +201,11 @@ func main() {
 		}
 		termServer.Listener = ln
 	}
+	failed := make(chan struct{}, 2) // a server that cannot listen: exit, so the service manager tries again
 	go func() {
 		if err := termServer.Run(ctx); err != nil {
 			slog.Error("terminal server exited", "err", err)
+			failed <- struct{}{}
 		}
 	}()
 
@@ -227,7 +229,7 @@ func main() {
 		if wgServer != nil {
 			liveDevice = wgServer
 		}
-		peersMgr = peers.NewManager(wgConfPath, publicIP, token, liveDevice)
+		peersMgr = peers.NewManager(wgConfPath, publicIP, authenticator.Token, liveDevice)
 	}
 
 	// ── Claude Code relay ─────────────────────────────────────────────────────
@@ -245,6 +247,7 @@ func main() {
 	go func() {
 		if err := server.Run(ctx); err != nil {
 			slog.Error("relay server exited", "err", err)
+			failed <- struct{}{}
 		}
 	}()
 
@@ -258,7 +261,14 @@ func main() {
 	go server.Hub().RunAttention(ctx, 5*time.Second)
 
 	// ── Wait for shutdown signal ──────────────────────────────────────────────
-	<-sigCh
+	select {
+	case <-sigCh:
+	case <-failed:
+		if wgServer != nil {
+			wgServer.Close()
+		}
+		os.Exit(1)
+	}
 	slog.Info("received shutdown signal, shutting down…")
 	cancel()
 
