@@ -18,8 +18,12 @@ PrivateTmp=true
 ProtectSystem=strict
 # /etc/wireguard must be writable: the relay updates wg0.conf when peers
 # are added or removed via `continuum-relay peers add|remove`.
-ReadWritePaths=/var/log/continuum /etc/wireguard
+# /etc/continuum/env: rotate_token rewrites the token in it.
+ReadWritePaths=/var/log/continuum /etc/wireguard /etc/continuum/env
 ReadOnlyPaths=/etc/continuum
+# /var/lib/continuum: the push tokens, so alerts go on after a restart.
+StateDirectory=continuum
+StateDirectoryMode=0700
 StandardOutput=append:/var/log/continuum/relay.log
 StandardError=append:/var/log/continuum/relay.log
 

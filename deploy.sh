@@ -291,8 +291,12 @@ config['write_files'].extend([
             'ProtectSystem=strict\n'
             '# /etc/wireguard must be writable: the relay updates wg0.conf\n'
             '# when peers are added/removed via `continuum-relay peers add|remove`.\n'
-            'ReadWritePaths=/var/log/continuum /etc/wireguard\n'
+            '# /etc/continuum/env: rotate_token rewrites the token in it.\n'
+            'ReadWritePaths=/var/log/continuum /etc/wireguard /etc/continuum/env\n'
             'ReadOnlyPaths=/etc/continuum\n'
+            '# /var/lib/continuum: the push tokens, so alerts go on after a restart.\n'
+            'StateDirectory=continuum\n'
+            'StateDirectoryMode=0700\n'
             'AmbientCapabilities=CAP_NET_ADMIN\n'
             'CapabilityBoundingSet=CAP_NET_ADMIN\n'
             'StandardOutput=append:/var/log/continuum/relay.log\n'
@@ -1510,6 +1514,7 @@ WGCONF
         "$CONTINUUM_TOKEN" | sudo tee /etc/continuum/env > /dev/null
       [[ -n "$OLLAMA_API_KEY" ]] && echo "OLLAMA_API_KEY=$OLLAMA_API_KEY" | sudo tee -a /etc/continuum/env > /dev/null
       sudo chmod 600 /etc/continuum/env
+      sudo chown "${USER}:${USER}" /etc/continuum/env
 
       # Install Ollama and bind to WireGuard interface
       curl -fsSL https://ollama.com/install.sh | sh
@@ -1533,8 +1538,12 @@ PrivateTmp=true
 ProtectSystem=strict
 # /etc/wireguard must be writable: the relay updates wg0.conf when peers
 # are added or removed via \`continuum-relay peers add|remove\`.
-ReadWritePaths=/var/log/continuum /etc/wireguard
+# /etc/continuum/env: rotate_token rewrites the token in it.
+ReadWritePaths=/var/log/continuum /etc/wireguard /etc/continuum/env
 ReadOnlyPaths=/etc/continuum
+# /var/lib/continuum: the push tokens, so alerts go on after a restart.
+StateDirectory=continuum
+StateDirectoryMode=0700
 AmbientCapabilities=CAP_NET_ADMIN
 CapabilityBoundingSet=CAP_NET_ADMIN
 StandardOutput=append:/var/log/continuum/relay.log
@@ -1606,7 +1615,7 @@ local_destroy() {
     sudo rm -f /etc/systemd/system/ttyd.service /etc/systemd/system/continuum-relay.service
     sudo rm -f /etc/wireguard/wg0.conf
     sudo rm -f /usr/local/bin/ttyd /usr/local/bin/continuum-relay
-    sudo rm -rf /etc/continuum
+    sudo rm -rf /etc/continuum /var/lib/continuum
     sudo systemctl daemon-reload
   fi
 
@@ -1740,8 +1749,12 @@ PrivateTmp=true
 ProtectSystem=strict
 # /etc/wireguard must be writable: the relay updates wg0.conf when peers are
 # added/removed via \`continuum-relay peers add|remove\`.
-ReadWritePaths=/var/log/continuum /etc/wireguard
+# /etc/continuum/env: rotate_token rewrites the token in it.
+ReadWritePaths=/var/log/continuum /etc/wireguard /etc/continuum/env
 ReadOnlyPaths=/etc/continuum
+# /var/lib/continuum: the push tokens, so alerts go on after a restart.
+StateDirectory=continuum
+StateDirectoryMode=0700
 AmbientCapabilities=CAP_NET_ADMIN
 CapabilityBoundingSet=CAP_NET_ADMIN
 StandardOutput=append:/var/log/continuum/relay.log
@@ -1824,7 +1837,7 @@ systemctl disable wg-quick@wg0 ttyd continuum-relay 2>/dev/null || true
 rm -f /etc/wireguard/wg0.conf
 rm -f /etc/systemd/system/ttyd.service /etc/systemd/system/continuum-relay.service
 rm -f /usr/local/bin/ttyd /usr/local/bin/continuum-relay
-rm -rf /etc/continuum
+rm -rf /etc/continuum /var/lib/continuum
 systemctl daemon-reload
 echo "Done."
 CLEANUP

@@ -113,6 +113,26 @@ And run:
 sudo continuum-relay   # needs root or CAP_NET_ADMIN to create the TUN
 ```
 
+### Upgrading an existing Linux install
+
+`install.sh` replaces only the binary on an existing install. Two things need a
+newer systemd unit: rotating the token from the app, and keeping the push tokens
+(so alerts go on) across a restart. In `/etc/systemd/system/continuum-relay.service`,
+add `/etc/continuum/env` to `ReadWritePaths=` and add the two `StateDirectory` lines:
+
+```ini
+ReadWritePaths=/var/log/continuum /etc/wireguard /etc/continuum/env
+StateDirectory=continuum
+StateDirectoryMode=0700
+```
+
+Then, with the unit's `User=` in place of `ubuntu`:
+
+```bash
+sudo chown ubuntu:ubuntu /etc/continuum/env
+sudo systemctl daemon-reload && sudo systemctl restart continuum-relay
+```
+
 ### Troubleshooting: macOS lists sessions but attach says "no sessions"
 
 **Symptom:** the iOS app shows your tmux sessions, but attaching to any of
