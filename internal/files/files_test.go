@@ -2,6 +2,7 @@ package files
 
 import (
 	"bytes"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newTestServer(t *testing.T) (*Server, string) {
@@ -158,5 +160,64 @@ func TestUpload_RejectsOversize(t *testing.T) {
 	s.HandleUpload(rec, req)
 	if rec.Code == http.StatusOK {
 		t.Fatalf("oversize upload accepted (status %d) — should be rejected", rec.Code)
+	}
+}
+
+// The file already there is lost only to a complete new one.
+func TestUpload_FailureKeepsTheOldFile(t *testing.T) {
+	s, dir := newTestServer(t)
+	path := filepath.Join(dir, "doc.txt")
+	if err := os.WriteFile(path, []byte("ORIGINAL"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	upload := func(body string) int {
+		req := httptest.NewRequest(http.MethodPost, "/api/files/upload", strings.NewReader(body))
+		req.Header.Set("Content-Type", "multipart/form-data; boundary=B")
+		rec := httptest.NewRecorder()
+		s.HandleUpload(rec, req)
+		return rec.Code
+	}
+	head := "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"doc.txt\"\r\n\r\n"
+	if code := upload(head + "cut sho"); code == http.StatusOK {
+		t.Fatal("a truncated upload was accepted")
+	}
+	if got, _ := os.ReadFile(path); string(got) != "ORIGINAL" {
+		t.Errorf("the old file is now %q", got)
+	}
+	if code := upload(head + "NEW\r\n--B--\r\n"); code != http.StatusOK {
+		t.Fatalf("status %d", code)
+	}
+	if got, _ := os.ReadFile(path); string(got) != "NEW" {
+		t.Errorf("the new file is %q", got)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Errorf("left behind: %v", entries)
+	}
+}
+
+// A slow upload outlives the server's read timeout.
+func TestUpload_SlowerThanTheReadTimeout(t *testing.T) {
+	s, dir := newTestServer(t)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(s.HandleUpload))
+	srv.Config.ReadTimeout = 300 * time.Millisecond
+	srv.Start()
+	defer srv.Close()
+	pr, pw := io.Pipe()
+	go func() {
+		io.WriteString(pw, "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"slow.txt\"\r\n\r\n")
+		for i := 0; i < 8; i++ {
+			io.WriteString(pw, "x")
+			time.Sleep(100 * time.Millisecond)
+		}
+		io.WriteString(pw, "\r\n--B--\r\n")
+		pw.Close()
+	}()
+	resp, err := http.Post(srv.URL, "multipart/form-data; boundary=B", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got, _ := os.ReadFile(filepath.Join(dir, "slow.txt")); resp.StatusCode != http.StatusOK || len(got) != 8 {
+		t.Errorf("status %d, %d bytes", resp.StatusCode, len(got))
 	}
 }

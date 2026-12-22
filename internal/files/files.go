@@ -33,6 +33,12 @@ const MaxUploadBytes = 100 * 1024 * 1024
 // before they ever reach the filesystem.
 var validName = regexp.MustCompile(`^[A-Za-z0-9 ._-]{1,255}$`)
 
+// uploadPrefix names an upload in progress; it takes its real name once complete.
+const uploadPrefix = ".continuum-upload-"
+
+// uploadTimeout is how long one upload may take. The server's own read timeout (30 s) is for small requests.
+const uploadTimeout = 30 * time.Minute
+
 // Server serves the shared-directory file API. Routes are registered by the
 // relay server, which also applies bearer auth before dispatching here.
 type Server struct {
@@ -43,6 +49,11 @@ type Server struct {
 // if missing.
 func New(dir string) *Server {
 	_ = os.MkdirAll(dir, 0o700)
+	if stale, err := filepath.Glob(filepath.Join(dir, uploadPrefix+"*")); err == nil { // cut short by a restart
+		for _, f := range stale {
+			_ = os.Remove(f)
+		}
+	}
 	return &Server{dir: dir}
 }
 
@@ -89,7 +100,7 @@ func (s *Server) HandleList(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]FileInfo, 0, len(entries))
 	for _, e := range entries {
-		if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+		if e.IsDir() || e.Type()&os.ModeSymlink != 0 || strings.HasPrefix(e.Name(), uploadPrefix) {
 			continue
 		}
 		info, err := e.Info()
@@ -152,6 +163,9 @@ func (s *Server) HandleUpload(w http.ResponseWriter, r *http.Request) {
 	// Cap the whole request body as a backstop; the per-file copy is also
 	// limited below so a lying Content-Length can't be trusted.
 	r.Body = http.MaxBytesReader(w, r.Body, MaxUploadBytes+1<<20)
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(uploadTimeout))
+	_ = rc.SetWriteDeadline(time.Now().Add(uploadTimeout + time.Minute))
 
 	mr, err := r.MultipartReader()
 	if err != nil {
@@ -177,10 +191,10 @@ func (s *Server) HandleUpload(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		// O_EXCL would reject overwrites; we intentionally allow overwrite (O_TRUNC)
-		// so re-uploading a corrected file works. O_NOFOLLOW prevents writing
-		// through a pre-planted symlink.
-		f, err := os.OpenFile(full, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
+		// Overwriting is allowed, so re-uploading a corrected file works, but only once
+		// the new file is complete: it is written beside the old one and then renamed.
+		// A rename replaces a pre-planted symlink instead of writing through it.
+		f, err := os.CreateTemp(s.dir, uploadPrefix+"*") // mode 0600
 		if err != nil {
 			_ = part.Close()
 			http.Error(w, "could not create file", http.StatusInternalServerError)
@@ -191,13 +205,18 @@ func (s *Server) HandleUpload(w http.ResponseWriter, r *http.Request) {
 		_ = part.Close()
 		closeErr := f.Close()
 		if copyErr != nil || closeErr != nil {
-			_ = os.Remove(full)
+			_ = os.Remove(f.Name())
 			http.Error(w, "write failed", http.StatusInternalServerError)
 			return
 		}
 		if written > MaxUploadBytes {
-			_ = os.Remove(full)
+			_ = os.Remove(f.Name())
 			http.Error(w, "file exceeds 100MB limit", http.StatusRequestEntityTooLarge)
+			return
+		}
+		if err := os.Rename(f.Name(), full); err != nil {
+			_ = os.Remove(f.Name())
+			http.Error(w, "write failed", http.StatusInternalServerError)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
