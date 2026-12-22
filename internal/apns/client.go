@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"sync"
@@ -93,6 +94,9 @@ type Alert struct {
 	Extra map[string]any
 }
 
+// SetTransport replaces how requests are sent, for tests.
+func (c *Client) SetTransport(t http.RoundTripper) { c.httpClient.Transport = t }
+
 // Send delivers a user-visible alert to the given APNs device token. Returns
 // ErrTokenInvalid (wrapped) when APNs reports the token is dead, so the caller
 // can drop it; other non-2xx responses return a transient error.
@@ -146,9 +150,9 @@ func (c *Client) Send(deviceToken string, alert Alert) error {
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
-		return fmt.Errorf("APNs request failed: %w", err)
+		return err
 	}
 	defer resp.Body.Close()
 
@@ -203,9 +207,9 @@ func (c *Client) SendBackground(deviceToken, topicSuffix, collapseID string, ext
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
-		return fmt.Errorf("APNs request failed: %w", err)
+		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -227,7 +231,7 @@ func (c *Client) SendBackground(deviceToken, topicSuffix, collapseID string, ext
 // SendLiveActivity updates an iOS Live Activity via APNs. activityToken is the
 // per-activity push token the app obtained from Activity.pushTokenUpdates (NOT
 // the device token). contentState is the JSON the widget's ContentState decodes
-// (status / isRunning / lastActivityAt). The apns-topic for Live Activities is
+// (status / isRunning / lastActivityAt, the last in seconds since 2001). The apns-topic for Live Activities is
 // the app bundle id with the ".push-type.liveactivity" suffix.
 //
 // Returns the HTTP status reason on failure; a 410 means the token is stale
@@ -261,9 +265,9 @@ func (c *Client) SendLiveActivity(activityToken string, contentState map[string]
 	req.Header.Set("apns-priority", "10")
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
-		return fmt.Errorf("APNs request failed: %w", err)
+		return err
 	}
 	defer resp.Body.Close()
 
@@ -278,6 +282,20 @@ func (c *Client) SendLiveActivity(activityToken string, contentState map[string]
 		return fmt.Errorf("APNs returned %d: %s", resp.StatusCode, errResp.Reason)
 	}
 	return nil
+}
+
+// do sends the request. http.Client's error quotes the URL, which ends in the device
+// token, so only the cause is passed on: callers log it.
+func (c *Client) do(req *http.Request) (*http.Response, error) {
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
+		return nil, fmt.Errorf("APNs request failed: %w", err)
+	}
+	return resp, nil
 }
 
 // invalidateJWT clears the cached token so the next getJWT rebuilds it.
