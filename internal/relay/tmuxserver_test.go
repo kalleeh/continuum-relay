@@ -4,6 +4,8 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -36,6 +38,12 @@ func privateTmux(t *testing.T) context.Context {
 	for try := 1; ; try++ {
 		out, err := tmuxCommand(ctx, "-f", "/dev/null", "new-session", "-d", "-s", "keep-server", "cat").CombinedOutput()
 		if err == nil {
+			// These tests end with kill-server: never on a server that is someone's.
+			socket, _ := tmuxCommand(ctx, "display-message", "-p", "#{socket_path}").Output()
+			dir, _ := filepath.EvalSymlinks(os.Getenv("TMUX_TMPDIR"))
+			if !strings.HasPrefix(string(socket), dir+"/") {
+				t.Fatalf("tmux is on %q, not in the test's own %q", socket, dir)
+			}
 			return ctx
 		}
 		version, _ := exec.Command("tmux", "-V").Output()

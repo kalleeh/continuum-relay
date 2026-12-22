@@ -196,9 +196,10 @@ func latestActivity(field string) time.Time {
 
 // tmuxSocketDir returns the TMUX_TMPDIR the relay and its PTY spawns should use
 // so tmux sockets live somewhere visible despite PrivateTmp. Empty string means
-// "use tmux's default" (macOS / no per-user runtime dir).
+// "use tmux's default" (macOS / no per-user runtime dir), or the TMUX_TMPDIR the
+// relay was given, which the PTY spawn leaves alone too.
 func tmuxSocketDir() string {
-	if runtime.GOOS != "linux" {
+	if runtime.GOOS != "linux" || os.Getenv("TMUX_TMPDIR") != "" {
 		return ""
 	}
 	uid := os.Getuid()
