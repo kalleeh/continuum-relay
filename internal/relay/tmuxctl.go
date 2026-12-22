@@ -235,6 +235,23 @@ func (h *Hub) SendText(name, text string) error {
 	return err
 }
 
+var errPromptChanged = errors.New("the session is not asking what it was when this key was chosen")
+
+// SendKeyFor is SendKey for someone who was looking at the question prompt, or, with unlessWaiting, at no
+// question at all. If the session has moved on the key is not pressed: it would answer something not seen.
+func (h *Hub) SendKeyFor(name, key, prompt string, unlessWaiting bool) error {
+	if prompt != "" || unlessWaiting {
+		screen, err := h.captureStyledNow(name, 0)
+		if err != nil {
+			return err
+		}
+		if screen.Prompt != prompt { // (empty while it asks nothing)
+			return errPromptChanged
+		}
+	}
+	return h.SendKey(name, key)
+}
+
 var errSessionWaiting = errors.New("the session is waiting for an answer")
 
 // enterDelay is left between the text and Enter: an agent that reads both at once takes them for a paste, and

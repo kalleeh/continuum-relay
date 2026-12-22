@@ -20,6 +20,7 @@ var ProtocolFeatures = []string{
 	"styled_screen",     // capture_screen with styled:true: state, chrome as data, colours
 	"screen_history",    // capture_screen with history:N: scrollback
 	"send_text_enter",   // send_text with enter:true and unless_waiting:true
+	"send_key_prompt",   // send_key with prompt:"..." (from a screen) or unless_waiting:true
 	"unregister_device", // unregister_device: no more pushes to that token
 	"list_status",       // list_sessions with status:true: the working/idle snapshot
 }

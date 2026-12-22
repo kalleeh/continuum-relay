@@ -95,9 +95,10 @@ func glanceKey(entries []glanceEntry) string {
 	return b.String()
 }
 
-// glanceQuiet is the least time between two silent pushes of the glance: the system only delivers a few an
-// hour, so changes are gathered up. Alerts carry the glance too and are not held back.
-const glanceQuiet = 2 * time.Minute
+// glanceQuiet is the least time between two silent pushes of the glance. Apple asks for no more than two or
+// three an hour and holds back or drops the rest, so changes are gathered up. Alerts carry the glance too and
+// are neither held back nor counted, so the first change after one still goes out at once.
+const glanceQuiet = 25 * time.Minute
 
 // sendGlance pushes the list silently to the registered Watch apps.
 func (h *Hub) sendGlance(entries []glanceEntry) {
@@ -134,7 +135,7 @@ func (h *Hub) RunAttention(ctx context.Context, poll time.Duration) {
 		return
 	}
 	seen := make(map[string]*attention)
-	sentGlance, sentGlanceAt := "", time.Time{}
+	sentGlance, silentAt := "", time.Time{}
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 	slog.Info("attention alerts started", "poll", poll)
@@ -185,10 +186,10 @@ func (h *Hub) RunAttention(ctx context.Context, poll time.Duration) {
 				h.sendAlert(attentionAlert(e.name, e.ev, glancePayload(glance)))
 			}
 			if len(events) > 0 {
-				sentGlance, sentGlanceAt = key, time.Now()
-			} else if key != sentGlance && time.Since(sentGlanceAt) >= glanceQuiet {
+				sentGlance = key
+			} else if key != sentGlance && time.Since(silentAt) >= glanceQuiet {
 				h.sendGlance(glance)
-				sentGlance, sentGlanceAt = key, time.Now()
+				sentGlance, silentAt = key, time.Now()
 			}
 			for name := range seen {
 				if !live[name] {

@@ -2,6 +2,7 @@ package relay
 
 import (
 	"fmt"
+	"hash/fnv"
 	"regexp"
 	"strconv"
 	"strings"
@@ -86,6 +87,7 @@ type Screen struct {
 	State   string
 	Elapsed string // how long a busy agent has been at it, "1m 30s"
 	Meta    ScreenMeta
+	Prompt  string // which question it is asking, while waiting; see promptID
 }
 
 var (
@@ -358,6 +360,7 @@ func parseScreen(raw string) Screen {
 	switch {
 	case waiting:
 		s.State = StateWaiting
+		s.Prompt = promptID(all)
 		shown = menuBlock(all)
 	case working:
 		s.State = StateWorking
@@ -388,6 +391,21 @@ func parseScreen(raw string) Screen {
 		}
 	}
 	return s
+}
+
+// promptID identifies the question on the screen, so that an answer can be held to the one it was given to. It
+// is made of all the text in view, since two questions often differ only in the command above them, but not of
+// where the cursor stands (moving it is not another question) nor of running times.
+func promptID(all []row) string {
+	h := fnv.New64a()
+	for _, r := range all {
+		line := strings.ReplaceAll(elapsedRe.ReplaceAllString(r.plain, ""), "❯", "")
+		if line = strings.Join(strings.Fields(line), " "); line != "" {
+			h.Write([]byte(line))
+			h.Write([]byte{'\n'})
+		}
+	}
+	return strconv.FormatUint(h.Sum64(), 16)
 }
 
 // anotherOption says whether a numbered option follows the one under the cursor, as in any menu.
@@ -541,6 +559,11 @@ func (h *Hub) captureStyledNow(name string, history int) (Screen, error) {
 		return Screen{}, err
 	}
 	screen := parseScreen(string(out))
+	if history > 0 && screen.State == StateWaiting {
+		// A question is what is in view, scrollback or not: read again without it, so its id is the same one
+		// that is worked out when the answer comes.
+		return h.captureStyledNow(name, 0)
+	}
 
 	captureMu.Lock()
 	now := time.Now()

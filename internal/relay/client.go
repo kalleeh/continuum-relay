@@ -45,7 +45,8 @@ type ClientMessage struct {
 	Lines         int    `json:"lines,omitempty"`           // capture_screen: how many trailing lines
 	Text          string `json:"text,omitempty"`            // send_text: typed into the session
 	Enter         bool   `json:"enter,omitempty"`           // send_text: press Enter once it is typed
-	UnlessWaiting bool   `json:"unless_waiting,omitempty"`  // send_text: type nothing if the session is asking something
+	UnlessWaiting bool   `json:"unless_waiting,omitempty"`  // send_text, send_key: do nothing if the session is asking something
+	Prompt        string `json:"prompt,omitempty"`          // send_key: only if it is still asking this (a screen's "prompt")
 	Agent         string `json:"agent,omitempty"`           // start_session: claude | kiro | terminal
 	Project       string `json:"project,omitempty"`         // start_session: one of the names list_projects returns
 	Status        bool   `json:"status,omitempty"`          // list_sessions: also send each session's working/idle state
@@ -283,7 +284,9 @@ func HandleClient(ctx context.Context, conn *websocket.Conn, hub *Hub, authentic
 			_ = writeText(ctx, conn, hub.SessionListJSON())
 
 		case "send_key":
-			if err := hub.SendKey(msg.Session, msg.Key); err != nil {
+			if err := hub.SendKeyFor(msg.Session, msg.Key, msg.Prompt, msg.UnlessWaiting); errors.Is(err, errPromptChanged) {
+				writeError(ctx, conn, "prompt_changed", err.Error())
+			} else if err != nil {
 				writeError(ctx, conn, "send_key_failed", err.Error())
 			}
 
@@ -301,8 +304,12 @@ func HandleClient(ctx context.Context, conn *websocket.Conn, hub *Hub, authentic
 					writeError(ctx, conn, "capture_failed", err.Error())
 					continue
 				}
-				writeJSON(ctx, conn, map[string]any{"type": "screen", "session": msg.Session, "lines": screen.Lines,
-					"state": screen.State, "elapsed": screen.Elapsed, "meta": screen.Meta})
+				reply := map[string]any{"type": "screen", "session": msg.Session, "lines": screen.Lines,
+					"state": screen.State, "elapsed": screen.Elapsed, "meta": screen.Meta}
+				if screen.Prompt != "" {
+					reply["prompt"] = screen.Prompt
+				}
+				writeJSON(ctx, conn, reply)
 				continue
 			}
 			lines, err := hub.CaptureScreen(msg.Session, msg.Lines)
